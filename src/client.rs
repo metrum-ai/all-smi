@@ -403,7 +403,8 @@ impl AllSmi {
     /// ```
     pub fn get_process_info(&self) -> Vec<ProcessInfo> {
         let gpu_info = self.get_gpu_info();
-        let mut all_processes = crate::device::process_list::collect_process_rows(&self.gpu_readers);
+        let mut all_processes =
+            crate::device::process_list::collect_process_rows(&self.gpu_readers);
         crate::device::process_list::align_gpu_process_device_indices(
             gpu_info
                 .iter()

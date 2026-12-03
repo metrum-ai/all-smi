@@ -569,7 +569,7 @@ impl Alerter {
                 let card_key = device_id(gpu);
                 self.mark_flash(&card_key);
                 out.push(AlertTransition {
-                    timestamp: Local::now(),
+                    timestamp: jiff::ZonedDateTime::now(),
                     host: gpu.hostname.clone(),
                     gpu_index: gpu.detail.get("index").and_then(|s| s.parse().ok()),
                     rule: RuleKind::HollowUtilization,
@@ -599,7 +599,7 @@ impl Alerter {
                 let card_key = device_id(gpu);
                 self.mark_flash(&card_key);
                 out.push(AlertTransition {
-                    timestamp: Local::now(),
+                    timestamp: jiff::ZonedDateTime::now(),
                     host: gpu.hostname.clone(),
                     gpu_index: gpu.detail.get("index").and_then(|s| s.parse().ok()),
                     rule: RuleKind::HollowUtilization,
@@ -912,7 +912,7 @@ impl Alerter {
         let card_key = device_id(gpu);
         self.mark_flash(&card_key);
         out.push(AlertTransition {
-            timestamp: Local::now(),
+            timestamp: jiff::ZonedDateTime::now(),
             host: gpu.hostname.clone(),
             gpu_index: gpu.detail.get("index").and_then(|s| s.parse().ok()),
             rule,

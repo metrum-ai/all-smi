@@ -294,28 +294,24 @@ fn check_mig(_ctx: &CheckCtx) -> CheckResult {
 static GPM_SUPPORTED: Check = Check {
     id: "nvidia.gpm.supported",
     title: "NVML GPM support (Hopper+)",
-    severity_on_fail: Severity::Warn,
     run: check_gpm_supported,
 };
 
 static DCGM_LIBRARY: Check = Check {
     id: "nvidia.dcgm.library",
     title: "DCGM library / dcgmi binary",
-    severity_on_fail: Severity::Warn,
     run: check_dcgm_library,
 };
 
 static DCGM_HOSTENGINE: Check = Check {
     id: "nvidia.dcgm.hostengine",
     title: "DCGM host engine",
-    severity_on_fail: Severity::Warn,
     run: check_dcgm_hostengine,
 };
 
 static DCGM_PROF_MODULE: Check = Check {
     id: "nvidia.dcgm.prof_module",
     title: "DCGM profiling fields (SM_ACTIVE)",
-    severity_on_fail: Severity::Warn,
     run: check_dcgm_prof_module,
 };
 

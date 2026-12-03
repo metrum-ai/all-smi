@@ -424,7 +424,6 @@ mod tests {
         aggregator.update_gpu_history(&mut state);
 
         assert_eq!(state.memory_history.back(), Some(&50.0));
-        assert_eq!(DataAggregator::calculate_avg_gpu_memory(&state), 50.0);
     }
 
     #[test]

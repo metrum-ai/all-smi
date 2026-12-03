@@ -787,7 +787,7 @@ impl MetricsParser {
                     apply_gpm_source(ensure_gpm_metrics(gpu_info), labels);
                 }
             "gpu_throttle_reason" => {
-                let reason = labels.get("reason").map(String::as_str).unwrap_or("");
+                let reason = labels.get("reason").unwrap_or("");
                 if let Some(partial) = ThrottleReasons::from_label(reason) {
                     let existing = gpu_info.throttle_reasons.get_or_insert_with(ThrottleReasons::default);
                     *existing = ThrottleReasons {
@@ -807,7 +807,7 @@ impl MetricsParser {
                 gpu_info.energy_hw_millijoules = Some(value as u64);
             }
             "gpu_remapped_rows" => {
-                let cause = labels.get("cause").map(String::as_str).unwrap_or("");
+                let cause = labels.get("cause").unwrap_or("");
                 let remap = gpu_info.remapped_rows.get_or_insert_with(RemappedRowsInfo::default);
                 match cause {
                     "correctable" => remap.correctable = value.max(0.0) as u32,
@@ -830,7 +830,7 @@ impl MetricsParser {
                     .unwrap_or(0);
                 let error_type = labels
                     .get("type")
-                    .cloned()
+                    .map(str::to_owned)
                     .unwrap_or_else(|| "unknown".to_string());
                 gpu_info.nvlink_errors.push(NvLinkErrorCount {
                     link_index: link,
@@ -1524,105 +1524,11 @@ fn ensure_gpm_metrics(gpu_info: &mut GpuInfo) -> &mut GpmMetrics {
     gpu_info.gpm_metrics.as_mut().expect("just populated above")
 }
 
-fn apply_gpm_source(gpm: &mut GpmMetrics, labels: &HashMap<String, String>) {
+fn apply_gpm_source(gpm: &mut GpmMetrics, labels: &Labels<'_>) {
     if let Some(label) = labels.get("source")
         && let Some(src) = TelemetrySource::from_label(label)
     {
         gpm.source = Some(src);
-    }
-}
-
-fn split_labels_respecting_quotes(labels_str: &str) -> Vec<&str> {
-    let bytes = labels_str.as_bytes();
-    let mut out: Vec<&str> = Vec::with_capacity(16);
-    let mut start = 0usize;
-    let mut i = 0usize;
-    let mut in_quotes = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_quotes {
-            if b == b'\\' && i + 1 < bytes.len() {
-                // Skip the escaped byte so `\"` doesn't terminate the quote.
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_quotes = false;
-            }
-            i += 1;
-        } else {
-            match b {
-                b'"' => {
-                    in_quotes = true;
-                    i += 1;
-                }
-                b',' => {
-                    out.push(&labels_str[start..i]);
-                    i += 1;
-                    start = i;
-                }
-                _ => {
-                    i += 1;
-                }
-            }
-        }
-    }
-    out.push(&labels_str[start..]);
-    out
-}
-
-/// Strip the surrounding double quotes from a Prometheus label value and
-/// un-escape the escape sequences emitted by `MetricBuilder::metric`
-/// (`\\`, `\"`, `\n`, `\r`). If the value is not quoted, fall back to the
-/// shared sanitizer so callers see consistent trimming behaviour for legacy
-/// unquoted inputs.
-fn unescape_label_value(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let inner = match (trimmed.strip_prefix('"'), trimmed.ends_with('"')) {
-        (Some(s), true) if trimmed.len() >= 2 => &s[..s.len() - 1],
-        _ => return sanitize_label_value(raw),
-    };
-
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('\\') => out.push('\\'),
-            Some('"') => out.push('"'),
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some(other) => {
-                // Unknown escape: keep the backslash and the following char
-                // verbatim so we do not silently lose data.
-                out.push('\\');
-                out.push(other);
-            }
-            None => out.push('\\'),
-        }
-    }
-
-    // Strip control characters (including ANSI escape sequences) to defend
-    // against TUI escape injection from compromised remote endpoints. This
-    // mirrors the stripping done in `sanitize_label_value` for unquoted
-    // values, ensuring ALL label values are safe regardless of quoting.
-    let out = crate::parsing::common::strip_control_chars(&out);
-
-    // Run through length truncation (the shared sanitizer also does this,
-    // but `inner` has already had its quotes removed and any stray
-    // leading/trailing whitespace inside the quotes is intentional).
-    const MAX_LABEL_VALUE_LENGTH: usize = 1024;
-    if out.len() > MAX_LABEL_VALUE_LENGTH {
-        let mut end = MAX_LABEL_VALUE_LENGTH;
-        while !out.is_char_boundary(end) {
-            end -= 1;
-        }
-        out[..end].to_string()
-    } else {
-        out
     }
 }
 

@@ -51,14 +51,12 @@ static ROCM_VERSION: Check = Check {
 static RAPL_ACCESS: Check = Check {
     id: "amd.rapl.access",
     title: "RAPL energy-counter access",
-    severity_on_fail: Severity::Info,
     run: check_rapl_access,
 };
 
 static UMC_BANDWIDTH: Check = Check {
     id: "amd.umc.bandwidth",
     title: "AMD UMC PMU bandwidth access",
-    severity_on_fail: Severity::Info,
     run: check_umc_bandwidth,
 };
 

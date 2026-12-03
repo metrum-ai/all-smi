@@ -208,9 +208,9 @@ impl<'a> ProcessMetricExporter<'a> {
                     "Per-process SM active fraction (0.0-1.0) from NVML process util",
                 )
                 .type_("all_smi_process_gpu_sm_active_ratio", "gauge")
-                .metric(
+                .metric_with_rendered_labels(
                     "all_smi_process_gpu_sm_active_ratio",
-                    &labels,
+                    labels,
                     format!("{:.4}", (process.gpu_utilization / 100.0).clamp(0.0, 1.0)),
                 );
             if let Some(mem) = process.gpu_mem_util {
@@ -220,9 +220,9 @@ impl<'a> ProcessMetricExporter<'a> {
                         "Per-process GPU memory active fraction (0.0-1.0)",
                     )
                     .type_("all_smi_process_gpu_mem_active_ratio", "gauge")
-                    .metric(
+                    .metric_with_rendered_labels(
                         "all_smi_process_gpu_mem_active_ratio",
-                        &labels,
+                        labels,
                         format!("{:.4}", (mem as f64 / 100.0).clamp(0.0, 1.0)),
                     );
             }
@@ -233,9 +233,9 @@ impl<'a> ProcessMetricExporter<'a> {
                         "Per-process encoder active fraction (0.0-1.0)",
                     )
                     .type_("all_smi_process_enc_active_ratio", "gauge")
-                    .metric(
+                    .metric_with_rendered_labels(
                         "all_smi_process_enc_active_ratio",
-                        &labels,
+                        labels,
                         format!("{:.4}", (enc as f64 / 100.0).clamp(0.0, 1.0)),
                     );
             }
@@ -246,9 +246,9 @@ impl<'a> ProcessMetricExporter<'a> {
                         "Per-process decoder active fraction (0.0-1.0)",
                     )
                     .type_("all_smi_process_dec_active_ratio", "gauge")
-                    .metric(
+                    .metric_with_rendered_labels(
                         "all_smi_process_dec_active_ratio",
-                        &labels,
+                        labels,
                         format!("{:.4}", (dec as f64 / 100.0).clamp(0.0, 1.0)),
                     );
             }

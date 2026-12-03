@@ -760,21 +760,16 @@ impl<'a> GpuMetricExporter<'a> {
             else {
                 continue;
             };
-            let domain_labels = [
-                ("gpu", info.name.as_str()),
-                ("instance", info.instance.as_str()),
-                ("gpu_uuid", info.uuid.as_str()),
-                ("gpu_index", row.index_str.as_str()),
-                ("domain", domain),
-            ];
+            let domain_labels = [("domain", domain)];
             builder
                 .help(
                     "all_smi_gpu_clock_domain_average_mhz",
                     "Time-filtered average GPU clock-domain frequency in MHz",
                 )
                 .type_("all_smi_gpu_clock_domain_average_mhz", "gauge")
-                .metric(
+                .metric_with_rendered_labels_and(
                     "all_smi_gpu_clock_domain_average_mhz",
+                    row.labels.as_str(),
                     &domain_labels,
                     mhz_value,
                 );
@@ -794,20 +789,14 @@ impl<'a> GpuMetricExporter<'a> {
             else {
                 continue;
             };
-            let reason_labels = [
-                ("gpu", info.name.as_str()),
-                ("instance", info.instance.as_str()),
-                ("gpu_uuid", info.uuid.as_str()),
-                ("gpu_index", row.index_str.as_str()),
-                ("reason", reason),
-            ];
+            let reason_labels = [("reason", reason)];
             builder
                 .help(
                     "all_smi_gpu_throttle_residency_raw",
                     "Raw AMD APU throttle-residency value; unit and monotonicity are unspecified by the kernel ABI",
                 )
                 .type_("all_smi_gpu_throttle_residency_raw", "gauge")
-                .metric("all_smi_gpu_throttle_residency_raw", &reason_labels, value);
+                .metric_with_rendered_labels_and("all_smi_gpu_throttle_residency_raw", row.labels.as_str(), &reason_labels, value);
         }
 
         for (prefix, metric, help) in [
@@ -838,17 +827,11 @@ impl<'a> GpuMetricExporter<'a> {
                 let Some(domain) = key.strip_prefix(prefix) else {
                     continue;
                 };
-                let labels = [
-                    ("gpu", info.name.as_str()),
-                    ("instance", info.instance.as_str()),
-                    ("gpu_uuid", info.uuid.as_str()),
-                    ("gpu_index", row.index_str.as_str()),
-                    ("domain", domain),
-                ];
+                let labels = [("domain", domain)];
                 builder
                     .help(metric, help)
                     .type_(metric, "gauge")
-                    .metric(metric, &labels, value);
+                    .metric_with_rendered_labels_and(metric, row.labels.as_str(), &labels, value);
             }
         }
 
@@ -856,37 +839,35 @@ impl<'a> GpuMetricExporter<'a> {
             .detail
             .get(detail_keys::AMD_PERFORMANCE_LEVEL_DETAIL_KEY)
         {
-            let labels = [
-                ("gpu", info.name.as_str()),
-                ("instance", info.instance.as_str()),
-                ("gpu_uuid", info.uuid.as_str()),
-                ("gpu_index", row.index_str.as_str()),
-                ("level", level.as_str()),
-            ];
+            let labels = [("level", level.as_str())];
             builder
                 .help(
                     "all_smi_gpu_performance_level_info",
                     "AMD forced performance-level mode",
                 )
                 .type_("all_smi_gpu_performance_level_info", "gauge")
-                .metric("all_smi_gpu_performance_level_info", &labels, 1);
+                .metric_with_rendered_labels_and(
+                    "all_smi_gpu_performance_level_info",
+                    row.labels.as_str(),
+                    &labels,
+                    1,
+                );
         }
 
         if let Some(profile) = info.detail.get(detail_keys::AMD_POWER_PROFILE_DETAIL_KEY) {
-            let labels = [
-                ("gpu", info.name.as_str()),
-                ("instance", info.instance.as_str()),
-                ("gpu_uuid", info.uuid.as_str()),
-                ("gpu_index", row.index_str.as_str()),
-                ("profile", profile.as_str()),
-            ];
+            let labels = [("profile", profile.as_str())];
             builder
                 .help(
                     "all_smi_gpu_power_profile_info",
                     "Active AMD power profile from sysfs",
                 )
                 .type_("all_smi_gpu_power_profile_info", "gauge")
-                .metric("all_smi_gpu_power_profile_info", &labels, 1);
+                .metric_with_rendered_labels_and(
+                    "all_smi_gpu_power_profile_info",
+                    row.labels.as_str(),
+                    &labels,
+                    1,
+                );
         }
 
         // Power limit metrics

@@ -46,7 +46,6 @@ static GPU_PERF_COUNTERS: Check = Check {
 static NPU: Check = Check {
     id: "windows.npu",
     title: "NPU discovery and performance counters (DXCore / PDH)",
-    severity_on_fail: Severity::Info,
     run: check_npu,
 };
 
