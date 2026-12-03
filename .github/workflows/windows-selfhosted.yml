@@ -121,6 +121,25 @@ jobs:
           Write-Output "::endgroup::"
           throw "the checkout at $env:GITHUB_WORKSPACE has no Cargo.toml"
 
+      # A checkout that reports success is not evidence of a tree; the failure
+      # above looked exactly like one until cargo ran. Fail here, with the git
+      # state in the log, rather than four steps later against an empty tree.
+      - name: Require a populated checkout
+        run: |
+          $ErrorActionPreference = "Continue"
+          $PSNativeCommandUseErrorActionPreference = $false
+          if (Test-Path -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "Cargo.toml")) { exit 0 }
+          Write-Output "::group::checkout diagnostics"
+          Write-Output "workspace: $env:GITHUB_WORKSPACE"
+          Get-ChildItem -LiteralPath $env:GITHUB_WORKSPACE -Force |
+            Select-Object Name | Format-Table | Out-String | Write-Output
+          git rev-parse --show-toplevel 2>&1 | Write-Output
+          git sparse-checkout list 2>&1 | Write-Output
+          Write-Output "--- skip-worktree entries"
+          git ls-files -v 2>&1 | Select-String -Pattern '^S ' | Select-Object -First 10 | Out-String | Write-Output
+          Write-Output "::endgroup::"
+          throw "the checkout at $env:GITHUB_WORKSPACE has no Cargo.toml"
+
       # Same persistent paths release.yml pins, so the registry and the
       # toolchain survive workspace cleanup between jobs. Must run before
       # any cargo or rustup invocation.
