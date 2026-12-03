@@ -121,44 +121,42 @@ async fn tick_period_does_not_include_the_collection_time() {
 }
 
 /// The read phase must not occupy an async worker: on a current-thread
-/// runtime a 10 ms timer still fires on time while a collect blocks for
-/// 500 ms. Before issue #503 the readers ran inside the async task, so the
-/// timer could not fire until the collect returned.
+/// runtime a timer can release the collector while its read is blocked.
+/// Readers running on the async worker would leave the collector waiting.
 #[tokio::test(flavor = "current_thread")]
 async fn a_blocking_collect_leaves_the_async_worker_free() {
     let bus = FrameBus::new(Duration::from_secs(60));
     let mut rx = bus.subscribe();
-    let started = Instant::now();
+    let (entered, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let released = std::sync::Mutex::new(released);
     let task = tokio::spawn(run_loop_with(
         shared_state(),
         bus.clone(),
         Duration::from_secs(60),
         "node-1".to_string(),
         false,
-        || {
-            std::thread::sleep(Duration::from_millis(500));
+        move || {
+            entered.send(()).unwrap();
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the async worker must release the collector while it is blocked");
             collected()
         },
     ));
-    // Let the loop start its first tick and enter the blocking collect.
-    tokio::task::yield_now().await;
 
-    let timer = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        started.elapsed()
-    });
-    let fired_after = timer.await.expect("timer task");
-    assert!(
-        fired_after < Duration::from_millis(250),
-        "a 10 ms timer fired after {fired_after:?}; the collect is blocking the worker"
-    );
-
-    // The collect was really in flight during that window.
+    tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("collector starts")
+        .expect("collector still active");
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    release.send(()).expect("collector still blocked");
     tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
-        .expect("a frame within 5 s")
+        .expect("collect completes")
         .expect("bus open");
-    assert!(started.elapsed() >= Duration::from_millis(450));
     task.abort();
 }
 

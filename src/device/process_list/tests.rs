@@ -197,12 +197,25 @@ fn process_rows_have_full_commands_and_no_thread_rows() {
         }
     }
 
-    let child = KillOnDrop(
-        crate::utils::command::new_command("sleep")
-            .arg("30")
+    // Wait for the child itself before asking sysinfo to read its argv.
+    // A PID returned by spawn does not guarantee its /proc row is ready.
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    const SCRIPT: &str = "echo ready; read line";
+    let mut child = KillOnDrop(
+        crate::utils::command::new_command("/bin/sh")
+            .args(["-c", SCRIPT])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
             .expect("spawn sleep"),
     );
+    let mut ready = String::new();
+    BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert_eq!(ready.trim(), "ready");
+    let expected_command = format!("/bin/sh -c {SCRIPT}");
     let child_pid = child.0.id();
 
     let (tid_tx, tid_rx) = mpsc::channel();
@@ -226,7 +239,7 @@ fn process_rows_have_full_commands_and_no_thread_rows() {
         .iter()
         .find(|row| row.pid == child_pid)
         .expect("child row");
-    assert_eq!(child_row.command, "sleep 30");
+    assert_eq!(child_row.command, expected_command);
     assert!(
         rows.iter().all(|row| row.pid != helper_tid),
         "thread {helper_tid} must not be a process row"
@@ -237,7 +250,7 @@ fn process_rows_have_full_commands_and_no_thread_rows() {
     let only = rows_for_pids(&system, &HashSet::from([child_pid, helper_tid]));
     assert_eq!(only.len(), 1);
     assert_eq!(only[0].pid, child_pid);
-    assert_eq!(only[0].command, "sleep 30");
+    assert_eq!(only[0].command, expected_command);
     assert!(only[0].uses_gpu);
 }
 
