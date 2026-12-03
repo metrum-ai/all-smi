@@ -16,7 +16,7 @@ jobs:
     runs-on: aws-pub-4c
     steps:
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Test Shadeform workflow selection and log redaction
         run: |
@@ -43,7 +43,7 @@ jobs:
           platform: linux-x86_64
 
       - name: Cache cargo
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -236,7 +236,7 @@ jobs:
     runs-on: aws-pub-4c
     steps:
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: debian/ copies must match packaging/systemd/
         run: |
@@ -382,7 +382,7 @@ jobs:
     needs: test
     steps:
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install AMD GPU dependencies
         run: |
@@ -396,7 +396,7 @@ jobs:
           platform: linux-x86_64
 
       - name: Cache cargo
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -853,7 +853,7 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup protoc
         uses: ./.github/actions/setup-protoc
@@ -864,7 +864,7 @@ jobs:
       # Its own key: `launchd-service` saves the same paths under the plain
       # `-cargo-` key, and only the first job to finish gets to save it.
       - name: Cache cargo
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -898,13 +898,16 @@ jobs:
       - name: Process list
         run: cargo test --lib device::process_list
 
+      - name: macOS CPU reader
+        run: cargo test --lib device::cpu_macos
+
   launchd-service:
     name: launchd Service Smoke Test
     runs-on: macos-15
     needs: test
     steps:
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup protoc
         uses: ./.github/actions/setup-protoc
@@ -913,7 +916,7 @@ jobs:
           platform: osx-aarch_64
 
       - name: Cache cargo
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -1161,7 +1164,7 @@ jobs:
     needs: test
     steps:
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # Install AMD GPU development libraries
       - name: Install AMD GPU dependencies
@@ -1183,7 +1186,7 @@ jobs:
           platform: linux-x86_64
 
       - name: Cache cargo
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -1201,6 +1204,31 @@ jobs:
 
       - name: Build library-only (no default features)
         run: cargo build --no-default-features --lib
+
+      # Keeps the library-only configuration's test suite compiling and
+      # passing; tests that need cli-only modules are gated on `cli`.
+      - name: Test library-only (no default features)
+        run: cargo test --no-default-features --lib --tests
+
+      # Guards PR #519: the binary-only dependencies stay behind `cli`, so a
+      # `default-features = false` consumer does not compile them. The default
+      # tree must still contain them, or the check would pass vacuously.
+      - name: Verify library-only dependency graph
+        run: |
+          set -euo pipefail
+          gated='^(reqwest|tracing-subscriber|whoami|url|zstd|flate2|tar|russh|windows-service|tracing-appender) v'
+          lib_tree="$(cargo tree -p all-smi --locked --no-default-features -e normal --target all --prefix none)"
+          full_tree="$(cargo tree -p all-smi --locked -e normal --target all --prefix none)"
+          if grep -Eq "$gated" <<<"$lib_tree"; then
+            echo "::error::a cli-only dependency leaked into the library-only build:"
+            grep -E "$gated" <<<"$lib_tree" | sort -u
+            exit 1
+          fi
+          present="$(grep -Eo "$gated" <<<"$full_tree" | sort -u | wc -l)"
+          if [ "$present" -ne 10 ]; then
+            echo "::error::expected all 10 gated crates in the default tree, found $present"
+            exit 1
+          fi
 
       # Guards issues #345 and #359: both feature configurations keep libdrm
       # out of the main binary, while the companion owns that linkage and can
@@ -1269,7 +1297,7 @@ jobs:
     runs-on: windows-11-arm
     steps:
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
@@ -1280,7 +1308,7 @@ jobs:
         uses: ./.github/actions/setup-clang-windows-arm64
 
       - name: Cache cargo
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry

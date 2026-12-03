@@ -248,6 +248,58 @@ pub const DPM_CLOCK_MAX_MHZ_DETAIL_KEY_PREFIX: &str = "DPM max MHz: ";
 pub const AMD_PERFORMANCE_LEVEL_DETAIL_KEY: &str = "amd_performance_level";
 pub const AMD_POWER_PROFILE_DETAIL_KEY: &str = "amd_power_profile";
 
+/// Reserved prefix of the Furiosa reader's per-PE utilization keys.
+///
+/// Both Furiosa collection paths write one entry per PE core under this
+/// prefix (`"pe_utilization_3"`), holding a bare percentage with two
+/// decimals (`"25.59"`). The underscore, not a dot, separates the core so
+/// the snapshot CSV query can address the value as
+/// `detail.pe_utilization_3`. The readings travel as the
+/// `all_smi_furiosa_pe_utilization_percent` gauge, one row per PE keyed by
+/// the `pe` label, so the family is listed in
+/// [`VOLATILE_DETAIL_KEY_PREFIXES`] and no key under the prefix reaches the
+/// `all_smi_gpu_info` label set. Read the family back through
+/// [`pe_utilizations`] rather than parsing the keys again.
+pub const PE_UTILIZATION_DETAIL_KEY_PREFIX: &str = "pe_utilization_";
+
+/// Upper bound on the per-PE keys one device carries, and the exclusive
+/// upper bound of an accepted PE core index. An RNGD card has 8 PEs; the
+/// cap keeps a broken reader or a hostile remote exporter from planting an
+/// unbounded key family in `detail`.
+pub const MAX_PE_UTILIZATION_ENTRIES: usize = 64;
+
+/// The `detail` key holding the utilization of PE `core`.
+pub fn pe_utilization_detail_key(core: u32) -> String {
+    format!("{PE_UTILIZATION_DETAIL_KEY_PREFIX}{core}")
+}
+
+/// The per-PE utilizations a device carries in `detail`, as
+/// `(core, percent)` pairs sorted by core.
+///
+/// Only keys whose suffix parses as a `u32` below
+/// [`MAX_PE_UTILIZATION_ENTRIES`] and whose value starts with a finite
+/// number in `0.0..=100.0` are returned; anything else is skipped, so a
+/// malformed entry never reaches the exporter or the TUI. The result holds
+/// at most [`MAX_PE_UTILIZATION_ENTRIES`] pairs.
+pub fn pe_utilizations(detail: &HashMap<String, String>) -> Vec<(u32, f64)> {
+    let mut pairs: Vec<(u32, f64)> = detail
+        .iter()
+        .filter_map(|(key, value)| {
+            let core = key
+                .strip_prefix(PE_UTILIZATION_DETAIL_KEY_PREFIX)?
+                .parse::<u32>()
+                .ok()
+                .filter(|core| (*core as usize) < MAX_PE_UTILIZATION_ENTRIES)?;
+            let pct = leading_number(value)
+                .filter(|pct| pct.is_finite() && (0.0..=100.0).contains(pct))?;
+            Some((core, pct))
+        })
+        .collect();
+    pairs.sort_by_key(|(core, _)| *core);
+    pairs.truncate(MAX_PE_UTILIZATION_ENTRIES);
+    pairs
+}
+
 /// Key prefixes whose runtime-built key families are continuously varying
 /// measurements, and which therefore must not become labels on
 /// `all_smi_gpu_info`.
@@ -271,6 +323,9 @@ pub const AMD_POWER_PROFILE_DETAIL_KEY: &str = "amd_power_profile";
 /// * `Frequency: ` (Intel Level Zero and AMD sysfs):
 ///   `all_smi_gpu_clock_domain_current_mhz`, one row per clock domain,
 ///   keyed by the `domain` label carrying the domain name.
+/// * `pe_utilization_` (Furiosa, both collection paths):
+///   `all_smi_furiosa_pe_utilization_percent`, one row per PE, keyed by the
+///   `pe` label carrying the core index.
 /// * `Average frequency: ` (AMD APU `gpu_metrics` v3):
 ///   `all_smi_gpu_clock_domain_average_mhz`, one row per average clock domain.
 pub const VOLATILE_DETAIL_KEY_PREFIXES: &[&str] = &[
@@ -281,6 +336,7 @@ pub const VOLATILE_DETAIL_KEY_PREFIXES: &[&str] = &[
     DPM_CLOCK_LEVEL_DETAIL_KEY_PREFIX,
     DPM_CLOCK_MIN_MHZ_DETAIL_KEY_PREFIX,
     DPM_CLOCK_MAX_MHZ_DETAIL_KEY_PREFIX,
+    PE_UTILIZATION_DETAIL_KEY_PREFIX,
 ];
 
 /// Detail keys whose value is a continuously varying measurement, and which
@@ -376,6 +432,13 @@ pub const VOLATILE_DETAIL_KEY_PREFIXES: &[&str] = &[
 ///   typed field, or the exporter's legacy detail fallback), so dropping the
 ///   label costs the wire only a churning display string. A duty-cycle-only
 ///   Level Zero percentage ships as `all_smi_gpu_fan_duty_cycle` instead.
+/// * `tdp_limit`, `tdc_limit`, `thermal_limit`, `dram_speed` (Tenstorrent):
+///   `all_smi_tenstorrent_tdp_limit_watts`,
+///   `all_smi_tenstorrent_tdc_limit_amperes`,
+///   `all_smi_tenstorrent_thermal_limit_celsius` and the `speed` label of
+///   `all_smi_tenstorrent_dram_info`. They are firmware limits and a memory
+///   clock, not device identity, and the TDP and TDC limits share their
+///   registers with the live power and current readings.
 /// * `combined_power_mw` (Apple Silicon): `all_smi_combined_power_watts`,
 ///   which reads this very key out of `detail`. Filtering removes labels
 ///   only, never `detail` entries, which is what keeps that gauge alive.
@@ -428,6 +491,10 @@ pub const VOLATILE_DETAIL_KEYS: &[&str] = &[
     "fan_speed",
     "fan_rpm",
     "heartbeat",
+    "tdp_limit",
+    "tdc_limit",
+    "thermal_limit",
+    "dram_speed",
     "combined_power_mw",
     "cpu_temperature",
     "gpu_temperature",
@@ -719,6 +786,15 @@ pub fn missing_metric_sources<'a>(
 mod tests {
     use super::*;
 
+    /// The Tenstorrent limit and DRAM keys ship as their own series and
+    /// stay out of the `all_smi_gpu_info` label set (#539).
+    #[test]
+    fn tenstorrent_limit_and_dram_keys_are_volatile() {
+        for key in ["tdp_limit", "tdc_limit", "thermal_limit", "dram_speed"] {
+            assert!(is_volatile_detail_key(key), "{key} is not registered");
+        }
+    }
+
     #[test]
     fn metrics_source_starts_clean_when_absent() {
         let mut detail = HashMap::new();
@@ -877,6 +953,51 @@ mod tests {
         ] {
             assert!(is_volatile_detail_key(key), "{key:?} must be volatile");
         }
+    }
+
+    /// Issue #536: the Furiosa per-PE keys are a reserved family, while the
+    /// static `pe_count` key stays an identity label.
+    #[test]
+    fn furiosa_pe_utilization_keys_are_volatile_but_pe_count_is_not() {
+        for key in ["pe_utilization_0", "pe_utilization_7", "pe_utilization_63"] {
+            assert!(is_volatile_detail_key(key), "{key:?} must be volatile");
+        }
+        assert!(!is_volatile_detail_key("pe_count"));
+        assert_eq!(pe_utilization_detail_key(3), "pe_utilization_3");
+    }
+
+    /// Issue #536: `pe_utilizations` is the one parser of the family. It
+    /// sorts by numeric core, skips malformed or out-of-range entries, and
+    /// never returns more than the cap.
+    #[test]
+    fn furiosa_pe_utilizations_parse_sort_and_bound() {
+        let mut detail: HashMap<String, String> = [
+            ("pe_utilization_10", "5.00"),
+            ("pe_utilization_2", "25.59"),
+            ("pe_utilization_0", "100.00"),
+            ("pe_utilization_x", "1.00"),
+            ("pe_utilization_-1", "1.00"),
+            ("pe_utilization_64", "1.00"),
+            ("pe_utilization_3", "NaN"),
+            ("pe_utilization_4", "101"),
+            ("pe_utilization_5", "-1"),
+            ("pe_utilization_6", "busy"),
+            ("pe_count", "64K"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        assert_eq!(
+            pe_utilizations(&detail),
+            vec![(0, 100.0), (2, 25.59), (10, 5.0)]
+        );
+
+        for core in 0..1000u32 {
+            detail.insert(pe_utilization_detail_key(core), "1.00".to_string());
+        }
+        let pairs = pe_utilizations(&detail);
+        assert_eq!(pairs.len(), MAX_PE_UTILIZATION_ENTRIES);
+        assert!(pairs.windows(2).all(|w| w[0].0 < w[1].0));
     }
 
     /// A prefix must not swallow whole names. The bare `frequency` key the

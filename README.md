@@ -132,7 +132,7 @@ Configuration is optional. To keep an exporter running across reboots, follow th
 
 ## Recent Updates
 
-- **v0.28.1 (2026/10/20):** Added Rebellions REBEL100 support with per-process NPU utilization and SKU-based model labels, stopped reporting non-Habana accel nodes as Intel Gaudi, and updated russh and luwen.
+- **v0.30.0 (2026/12/02):** Reported Furiosa utilization as the PE average with per-PE values, read furiosa-smi 2026.x memory, decoded Tenstorrent limits and firmware, and matched every mock platform to the real exporter.
 
 ## Documentation
 

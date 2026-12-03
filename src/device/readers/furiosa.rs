@@ -20,10 +20,12 @@ use crate::device::common::execute_command_default;
 use crate::device::common::parsers::{
     parse_device_id, parse_frequency_mhz, parse_memory_mb_to_bytes, parse_power, parse_temperature,
 };
-use crate::device::readers::common_cache::{DetailBuilder, DeviceStaticInfo};
+use crate::device::readers::common_cache::{
+    COALESCE_WINDOW, CoalescedSlot, DetailBuilder, DeviceStaticInfo,
+};
+use crate::device::readers::detail_keys::{MAX_PE_UTILIZATION_ENTRIES, pe_utilization_detail_key};
 use crate::device::types::{GpuInfo, ProcessInfo};
 use crate::utils::get_hostname;
-use chrono::Local;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -34,11 +36,20 @@ use furiosa_smi_rs::list_devices;
 
 /// Collection method for Furiosa NPU metrics
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 pub enum CollectionMethod {
     /// Use furiosa-smi command-line tool
+    // Constructed by the tests and when the furiosa-smi-rs backend is absent.
+    #[cfg_attr(
+        all(target_os = "linux", feature = "furiosa-smi-rs", not(test)),
+        allow(dead_code)
+    )]
     FuriosaSmi,
     /// Use furiosa-smi-rs crate
+    // Constructed only when the furiosa-smi-rs backend is compiled in.
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "furiosa-smi-rs")),
+        allow(dead_code)
+    )]
     FuriosaSmiRs,
 }
 
@@ -47,10 +58,6 @@ pub enum CollectionMethod {
 /// and RNGD format with --format flag
 #[derive(Debug, Deserialize)]
 struct FuriosaSmiInfoJson {
-    /// Warboy uses numeric "index" (e.g., "0"), RNGD omits this field
-    #[serde(default)]
-    #[allow(dead_code)]
-    index: String,
     arch: String,
     dev_name: String,
     device_uuid: String,
@@ -69,19 +76,7 @@ struct FuriosaSmiInfoJson {
 
 #[derive(Debug, Deserialize)]
 struct FuriosaSmiStatusJson {
-    /// Warboy uses "index", RNGD omits this field
-    #[serde(default)]
-    #[allow(dead_code)]
-    index: String,
-    #[allow(dead_code)]
-    arch: String,
     device: String,
-    #[allow(dead_code)]
-    liveness: String,
-    /// Warboy only
-    #[serde(default)]
-    #[allow(dead_code)]
-    cores: Vec<FuriosaCoreInfo>,
     /// RNGD provides per-device memory info
     #[serde(default)]
     memory: Option<FuriosaStatusMemory>,
@@ -89,38 +84,129 @@ struct FuriosaSmiStatusJson {
 }
 
 /// Memory info from RNGD status output
+///
+/// furiosa-smi 2026.x puts `used_size` / `total_size` directly under `memory`;
+/// older output nests them under a `DRAM` object. Both are accepted.
 #[derive(Debug, Deserialize)]
 struct FuriosaStatusMemory {
-    #[serde(alias = "DRAM")]
+    #[serde(default, deserialize_with = "lenient_byte_size")]
+    used_size: Option<u64>,
+    #[serde(default, deserialize_with = "lenient_byte_size")]
+    total_size: Option<u64>,
+    #[serde(default, alias = "DRAM")]
     dram: Option<FuriosaDramInfo>,
+}
+
+/// Read an optional byte count without letting an unexpected value type fail
+/// the whole status list: a non-negative integer or a finite non-negative
+/// float (truncated) is accepted, anything else becomes `None`.
+fn lenient_byte_size<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|v| {
+        v.as_u64().or_else(|| {
+            v.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0 && *f <= u64::MAX as f64)
+                .map(|f| f as u64)
+        })
+    }))
+}
+
+impl FuriosaStatusMemory {
+    /// Resolve `(used, total)` bytes: flat fields first, then the nested
+    /// `DRAM` object. Returns `None` when neither layout carried any size.
+    fn sizes(&self) -> Option<(u64, u64)> {
+        let used = self.used_size.or(self.dram.as_ref().map(|d| d.used_size));
+        let total = self.total_size.or(self.dram.as_ref().map(|d| d.total_size));
+        if used.is_none() && total.is_none() {
+            return None;
+        }
+        Some((
+            used.unwrap_or(0),
+            total.unwrap_or(FURIOSA_HBM3_MEMORY_BYTES),
+        ))
+    }
 }
 
 #[derive(Debug, Deserialize)]
 struct FuriosaDramInfo {
     used_size: u64,
     total_size: u64,
-    #[allow(dead_code)]
-    used_ratio: f64,
-}
-
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
-struct FuriosaCoreInfo {
-    idx: u32,
-    status: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct FuriosaPeUtilization {
-    #[allow(dead_code)]
-    pe_core: u32,
-    /// RNGD has pe_occupancy field
-    #[serde(default)]
-    #[allow(dead_code)]
-    pe_occupancy: bool,
+    /// PE core index (RNGD). Absent on layouts that do not report it, and
+    /// `None` when it is not a non-negative integer; the entry's position in
+    /// the list stands in for it then.
+    #[serde(default, deserialize_with = "lenient_pe_core")]
+    pe_core: Option<u32>,
     /// Warboy uses "utilization", RNGD uses "pe_utilization"
     #[serde(alias = "pe_utilization")]
     utilization: f64,
+}
+
+/// Read an optional PE core index without letting an unexpected value type
+/// fail the whole status list: a non-negative integer that fits `u32` is
+/// accepted, anything else (a string, a negative or fractional number)
+/// becomes `None`.
+fn lenient_pe_core<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .and_then(|v| v.as_u64())
+        .and_then(|core| u32::try_from(core).ok()))
+}
+
+/// Card utilization as the mean of the per-PE readings.
+///
+/// Non-finite readings are ignored and each finite reading is clamped to
+/// `0.0..=100.0` first, the same rule the per-PE detail keys use, so the card
+/// value stays in range and equals the mean of the displayed per-PE values.
+/// `0.0` when no finite reading remains.
+/// Both collection paths report the card through this function, so a card
+/// reads the same whichever backend sampled it.
+pub(crate) fn mean_pe_utilization(values: impl IntoIterator<Item = f64>) -> f64 {
+    let (sum, count) = values
+        .into_iter()
+        .filter(|v| v.is_finite())
+        .fold((0.0, 0usize), |(sum, count), v| {
+            (sum + v.clamp(0.0, 100.0), count + 1)
+        });
+    if count == 0 { 0.0 } else { sum / count as f64 }
+}
+
+/// Write one `pe_utilization_<core>` entry per PE into `detail`.
+///
+/// Shared by the CLI and furiosa-smi-rs paths so both fill the same keys:
+/// non-finite readings and cores at or above
+/// [`MAX_PE_UTILIZATION_ENTRIES`] are skipped, values are clamped to
+/// `0.0..=100.0` and written with two decimals, and a repeated core keeps
+/// the later reading.
+fn insert_pe_utilization_details(
+    detail: &mut HashMap<String, String>,
+    pes: impl IntoIterator<Item = (u32, f64)>,
+) {
+    for (core, pct) in pes {
+        if !pct.is_finite() || core as usize >= MAX_PE_UTILIZATION_ENTRIES {
+            continue;
+        }
+        let pct = pct.clamp(0.0, 100.0);
+        detail.insert(pe_utilization_detail_key(core), format!("{pct:.2}"));
+    }
+}
+
+/// The `(core, percent)` pairs of one `furiosa-smi status` entry, with the
+/// list position standing in for a missing `pe_core`.
+fn cli_pe_pairs(pes: &[FuriosaPeUtilization]) -> impl Iterator<Item = (u32, f64)> + '_ {
+    pes.iter().enumerate().filter_map(|(position, pe)| {
+        let core = pe.pe_core.or_else(|| u32::try_from(position).ok())?;
+        Some((core, pe.utilization))
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,17 +220,56 @@ struct FuriosaPsOutputJson {
     cmd: String,
     /// Warboy has memory field, RNGD omits it
     #[serde(default)]
-    #[allow(dead_code)]
     memory: String,
+}
+
+/// Runs one `furiosa-smi <subcommand>` with JSON output and returns its
+/// stdout, or `None` when the run failed.
+type SmiRunner = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// How long a failed re-enumeration of the devices is remembered (`furiosa`
+/// feature). Enumerating creates a new device observer, so a device that
+/// keeps erroring triggers it at most once per interval.
+#[cfg(all(target_os = "linux", feature = "furiosa-smi-rs"))]
+const DEVICE_REENUMERATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// One enumerated device with the identity read from it at enumeration time
+/// (`furiosa` feature).
+#[cfg(all(target_os = "linux", feature = "furiosa-smi-rs"))]
+struct RsDevice {
+    device: furiosa_smi_rs::Device,
+    static_info: DeviceStaticInfo,
+}
+
+/// The cached device list of the `furiosa` feature path.
+#[cfg(all(target_os = "linux", feature = "furiosa-smi-rs"))]
+#[derive(Default)]
+struct RsDeviceCache {
+    devices: Option<std::sync::Arc<Vec<RsDevice>>>,
+    /// Set when a per-device call failed; the list is enumerated again once
+    /// the gate allows it.
+    stale: bool,
 }
 
 pub struct FuriosaNpuReader {
     collection_method: CollectionMethod,
     /// Cached static device information per device index (CLI method)
     device_static_info_cli: OnceLock<HashMap<String, DeviceStaticInfo>>,
-    /// Cached static device information per device UUID (RS method)
+    /// This tick's parsed `furiosa-smi info`, so a repeated `get_gpu_info`
+    /// within the window does not spawn again (CLI method).
+    info_cli: CoalescedSlot<Vec<FuriosaSmiInfoJson>>,
+    /// This tick's parsed `furiosa-smi status` (CLI method).
+    status_cli: CoalescedSlot<Vec<FuriosaSmiStatusJson>>,
+    /// Runs `furiosa-smi`; replaced by a counting fake in tests.
+    smi_runner: SmiRunner,
+    /// Devices and their static identity, enumerated once (RS method).
+    /// `list_devices()` builds a new device observer on every call, so the
+    /// handles are kept instead of being fetched each tick.
     #[cfg(all(target_os = "linux", feature = "furiosa-smi-rs"))]
-    device_static_info_rs: OnceLock<HashMap<String, DeviceStaticInfo>>,
+    devices_rs: std::sync::Mutex<RsDeviceCache>,
+    /// Limits re-enumeration to once per [`DEVICE_REENUMERATE_INTERVAL`].
+    #[cfg(all(target_os = "linux", feature = "furiosa-smi-rs"))]
+    reenumerate_gate: crate::device::readers::common_cache::RetryGate,
 }
 
 impl Default for FuriosaNpuReader {
@@ -155,6 +280,10 @@ impl Default for FuriosaNpuReader {
 
 impl FuriosaNpuReader {
     pub fn new() -> Self {
+        Self::with_smi_runner(Box::new(furiosa_smi_json))
+    }
+
+    fn with_smi_runner(smi_runner: SmiRunner) -> Self {
         // Determine which collection method to use
         #[cfg(all(target_os = "linux", feature = "furiosa-smi-rs"))]
         let collection_method = CollectionMethod::FuriosaSmiRs;
@@ -165,99 +294,65 @@ impl FuriosaNpuReader {
         Self {
             collection_method,
             device_static_info_cli: OnceLock::new(),
+            info_cli: CoalescedSlot::new(),
+            status_cli: CoalescedSlot::new(),
+            smi_runner,
             #[cfg(all(target_os = "linux", feature = "furiosa-smi-rs"))]
-            device_static_info_rs: OnceLock::new(),
+            devices_rs: std::sync::Mutex::new(RsDeviceCache::default()),
+            #[cfg(all(target_os = "linux", feature = "furiosa-smi-rs"))]
+            reenumerate_gate: crate::device::readers::common_cache::RetryGate::new(),
         }
     }
 
-    /// Get cached static device info for CLI method, initializing if needed
-    fn get_device_static_info_cli(&self) -> &HashMap<String, DeviceStaticInfo> {
-        self.device_static_info_cli.get_or_init(|| {
-            let mut device_info_map = HashMap::new();
-
-            // Get device info to extract static fields
-            if let Some(stdout) = furiosa_smi_json("info")
-                && let Ok(devices) = serde_json::from_str::<Vec<FuriosaSmiInfoJson>>(&stdout)
-            {
-                // Use common MAX_DEVICES constant
-                const MAX_DEVICES: usize = crate::device::readers::common_cache::MAX_DEVICES;
-                let devices_to_process: Vec<_> = devices.into_iter().take(MAX_DEVICES).collect();
-
-                for device in devices_to_process {
-                    // Build detail HashMap using DetailBuilder
-                    let mut builder = DetailBuilder::new()
-                        .insert("serial_number", &device.device_sn)
-                        .insert("firmware_version", &device.firmware)
-                        .insert("pci_bdf", &device.pci_bdf)
-                        .insert("pci_dev", &device.pci_dev)
-                        .insert("architecture", device.arch.to_uppercase())
-                        .insert("core_count", "8")
-                        .insert("pe_count", "64K")
-                        .insert("memory_bandwidth", "1.63TB/s")
-                        .insert("on_chip_sram", "256MB");
-
-                    // Only add pert_version if available (Warboy has it, RNGD may not)
-                    if !device.pert.is_empty() {
-                        builder = builder
-                            .insert("pert_version", &device.pert)
-                            .insert_lib_info("PERT", Some(&device.pert));
-                    }
-
-                    let detail = builder.build();
-
-                    let static_info = DeviceStaticInfo::with_details(
-                        format!("Furiosa {}", device.arch.to_uppercase()),
-                        Some(device.device_uuid.clone()),
-                        detail,
-                    );
-
-                    // Use dev_name as key (e.g., "npu0") for both Warboy and RNGD
-                    device_info_map.insert(device.dev_name.clone(), static_info);
-                }
-            }
-
-            device_info_map
-        })
+    /// Cached static device info for the CLI method, built from an already
+    /// parsed `furiosa-smi info` so the first tick does not run it twice.
+    ///
+    /// Returns `None` until an `info` result with at least one device has
+    /// been seen. An empty map is never committed to the cache: caching it
+    /// after one failed or empty first `info` would hide every device for
+    /// the rest of the process.
+    fn get_device_static_info_cli(
+        &self,
+        devices: &[FuriosaSmiInfoJson],
+    ) -> Option<&HashMap<String, DeviceStaticInfo>> {
+        if let Some(cached) = self.device_static_info_cli.get() {
+            return Some(cached);
+        }
+        let device_info_map = build_static_info_cli(devices);
+        if device_info_map.is_empty() {
+            return None;
+        }
+        Some(self.device_static_info_cli.get_or_init(|| device_info_map))
     }
 
-    /// Get cached static device info for RS method, initializing if needed
+    /// The enumerated devices of the RS method.
+    ///
+    /// Enumerates on the first call, and again when a per-device call has
+    /// failed since (see [`Self::mark_devices_rs_stale`]), at most once per
+    /// [`DEVICE_REENUMERATE_INTERVAL`]. A failed enumeration keeps the list
+    /// already held.
     #[cfg(all(target_os = "linux", feature = "furiosa-smi-rs"))]
-    fn get_device_static_info_rs(&self) -> &HashMap<String, DeviceStaticInfo> {
-        self.device_static_info_rs.get_or_init(|| {
-            let mut device_info_map = HashMap::new();
-
-            if let Ok(devices) = list_devices() {
-                // Use common MAX_DEVICES constant
-                const MAX_DEVICES: usize = crate::device::readers::common_cache::MAX_DEVICES;
-                let devices_to_process: Vec<_> = devices.iter().take(MAX_DEVICES).collect();
-
-                for device in devices_to_process {
-                    if let Ok(info) = device.device_info() {
-                        // Build detail HashMap using DetailBuilder
-                        let detail = DetailBuilder::new()
-                            .insert("serial_number", info.serial())
-                            .insert("firmware_version", info.firmware_version().to_string())
-                            .insert("architecture", format!("{:?}", info.arch()))
-                            .insert("core_count", info.core_num().to_string())
-                            .insert("bdf", info.bdf())
-                            .insert("numa_node", info.numa_node().to_string())
-                            // Add unified AI acceleration library labels
-                            .insert_lib_info("PERT", Some(&info.pert_version().to_string()))
-                            .build();
-
-                        let static_info = DeviceStaticInfo::with_details(
-                            format!("Furiosa {:?}", info.arch()),
-                            Some(info.uuid()),
-                            detail,
-                        );
-
-                        device_info_map.insert(info.uuid(), static_info);
-                    }
-                }
+    fn get_devices_rs(&self, now: std::time::Instant) -> Option<std::sync::Arc<Vec<RsDevice>>> {
+        let mut cache = self.devices_rs.lock().unwrap_or_else(|e| e.into_inner());
+        let wanted = cache.devices.is_none() || cache.stale;
+        if wanted && !self.reenumerate_gate.is_blocked(now) {
+            // Whatever the outcome, do not enumerate again within the interval.
+            self.reenumerate_gate.fail(now, DEVICE_REENUMERATE_INTERVAL);
+            if let Some(devices) = enumerate_devices_rs() {
+                cache.devices = Some(std::sync::Arc::new(devices));
+                cache.stale = false;
             }
+        }
+        cache.devices.clone()
+    }
 
-            device_info_map
-        })
+    /// Note that a per-device call failed, so the handles may be outdated.
+    #[cfg(all(target_os = "linux", feature = "furiosa-smi-rs"))]
+    fn mark_devices_rs_stale(&self) {
+        self.devices_rs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stale = true;
     }
 
     /// Get NPU info based on collection method
@@ -272,92 +367,92 @@ impl FuriosaNpuReader {
     /// Get NPU info using furiosa-smi-rs crate
     #[cfg(all(target_os = "linux", feature = "furiosa-smi-rs"))]
     fn get_npu_info_rs(&self) -> Vec<GpuInfo> {
-        // Initialize library and list devices
-        let devices = match list_devices() {
-            Ok(devices) => devices,
-            Err(_) => return Vec::new(),
+        let Some(devices) = self.get_devices_rs(std::time::Instant::now()) else {
+            return Vec::new();
         };
 
-        let time = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let time = jiff::ZonedDateTime::now()
+            .strftime("%Y-%m-%d %H:%M:%S")
+            .to_string();
         let hostname = get_hostname();
 
-        // Get cached static info
-        let static_info_map = self.get_device_static_info_rs();
-
-        devices
+        let mut any_failed = false;
+        let rows = devices
             .iter()
-            .filter_map(|device| {
-                // Get device information using 2025.3.0 API
-                let info = device.device_info().ok()?;
-                let uuid = info.uuid();
+            .filter_map(|entry| {
+                // Dynamic performance metrics only; identity is cached.
+                let row = (|| {
+                    let device = &entry.device;
+                    let utilization = device.core_utilization().ok()?;
+                    let temperature = device.device_temperature().ok()?;
+                    let power = device.power_consumption().ok()?;
+                    let governor = device.governor_profile().ok()?;
+                    let core_freq = device.core_frequency().ok()?;
 
-                // Get cached static info for this device
-                let static_info = static_info_map.get(&uuid)?;
-
-                // Get dynamic performance metrics only
-                let utilization = device.core_utilization().ok()?;
-                let temperature = device.device_temperature().ok()?;
-                let power = device.power_consumption().ok()?;
-                let governor = device.governor_profile().ok()?;
-                let core_freq = device.core_frequency().ok()?;
-
-                create_gpu_info_from_device_2025_cached(
-                    static_info,
-                    &utilization,
-                    &temperature,
-                    &power,
-                    &governor,
-                    &core_freq,
-                    &time,
-                    &hostname,
-                )
+                    create_gpu_info_from_device_2025_cached(
+                        &entry.static_info,
+                        &utilization,
+                        &temperature,
+                        &power,
+                        &governor,
+                        &core_freq,
+                        &time,
+                        &hostname,
+                    )
+                })();
+                any_failed |= row.is_none();
+                row
             })
-            .collect()
+            .collect();
+        if any_failed {
+            self.mark_devices_rs_stale();
+        }
+        rows
     }
 
     /// Get NPU info using furiosa-smi command
     fn get_npu_info_cli(&self) -> Vec<GpuInfo> {
-        // Get cached static info first (this will call furiosa-smi info once)
-        let static_info_map = self.get_device_static_info_cli();
-
         // Get status for utilization and memory (dynamic data)
-        let status_stdout = match furiosa_smi_json("status") {
-            Some(stdout) => stdout,
-            None => return Vec::new(),
+        let Some(status_list) = self.status_cli.get_or_fetch(COALESCE_WINDOW, || {
+            let stdout = (self.smi_runner)("status")?;
+            Some(serde_json::from_str::<Vec<FuriosaSmiStatusJson>>(&stdout).unwrap_or_default())
+        }) else {
+            return Vec::new();
         };
 
-        let status_list: Vec<FuriosaSmiStatusJson> =
-            serde_json::from_str(&status_stdout).unwrap_or_default();
-
-        // Also need to get info for dynamic fields (temperature, power, frequency, governor)
-        let info_stdout = match furiosa_smi_json("info") {
-            Some(stdout) => stdout,
-            None => return Vec::new(),
+        // `info` carries the dynamic fields (temperature, power, frequency,
+        // governor) and, on the first tick, the static identity as well.
+        let Some(devices) = self.info_cli.get_or_fetch(COALESCE_WINDOW, || {
+            let stdout = (self.smi_runner)("info")?;
+            serde_json::from_str::<Vec<FuriosaSmiInfoJson>>(&stdout).ok()
+        }) else {
+            return Vec::new();
         };
 
-        let devices: Vec<FuriosaSmiInfoJson> = match serde_json::from_str(&info_stdout) {
-            Ok(devices) => devices,
-            Err(_) => return Vec::new(),
+        let Some(static_info_map) = self.get_device_static_info_cli(&devices) else {
+            return Vec::new();
         };
 
-        let time = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let time = jiff::ZonedDateTime::now()
+            .strftime("%Y-%m-%d %H:%M:%S")
+            .to_string();
         let hostname = get_hostname();
 
         devices
-            .into_iter()
+            .iter()
             .filter_map(|device| {
                 // Use dev_name (e.g., "npu0") as the lookup key
                 let static_info = static_info_map.get(&device.dev_name)?;
                 // Match status by device field (RNGD) which also uses dev_name format
                 let status = status_list.iter().find(|s| s.device == device.dev_name);
-                create_gpu_info_from_cli_cached(static_info, &device, status, &time, &hostname)
+                create_gpu_info_from_cli_cached(static_info, device, status, &time, &hostname)
             })
             .collect()
     }
 
     /// Get process info using furiosa-smi ps
     fn get_process_info_internal(&self) -> Vec<ProcessInfo> {
-        let stdout = match furiosa_smi_json("ps") {
+        let stdout = match (self.smi_runner)("ps") {
             Some(stdout) => stdout,
             None => return Vec::new(),
         };
@@ -385,6 +480,86 @@ impl GpuReader for FuriosaNpuReader {
 }
 
 // Helper functions
+
+/// Static identity per `dev_name` from one parsed `furiosa-smi info`.
+fn build_static_info_cli(devices: &[FuriosaSmiInfoJson]) -> HashMap<String, DeviceStaticInfo> {
+    // Use common MAX_DEVICES constant
+    const MAX_DEVICES: usize = crate::device::readers::common_cache::MAX_DEVICES;
+    let mut device_info_map = HashMap::new();
+
+    for device in devices.iter().take(MAX_DEVICES) {
+        // Build detail HashMap using DetailBuilder
+        let mut builder = DetailBuilder::new()
+            .insert("serial_number", &device.device_sn)
+            .insert("firmware_version", &device.firmware)
+            .insert("pci_bdf", &device.pci_bdf)
+            .insert("pci_dev", &device.pci_dev)
+            .insert("architecture", device.arch.to_uppercase())
+            .insert("core_count", "8")
+            .insert("pe_count", "64K")
+            .insert("memory_bandwidth", "1.63TB/s")
+            .insert("on_chip_sram", "256MB");
+
+        // Only add pert_version if available (Warboy has it, RNGD may not)
+        if !device.pert.is_empty() {
+            builder = builder
+                .insert("pert_version", &device.pert)
+                .insert_lib_info("PERT", Some(&device.pert));
+        }
+
+        let static_info = DeviceStaticInfo::with_details(
+            format!("Furiosa {}", device.arch.to_uppercase()),
+            Some(device.device_uuid.clone()),
+            builder.build(),
+        );
+
+        // Use dev_name as key (e.g., "npu0") for both Warboy and RNGD
+        device_info_map.insert(device.dev_name.clone(), static_info);
+    }
+
+    device_info_map
+}
+
+/// Enumerate the devices and read each one's static identity (RS method).
+///
+/// `None` when enumeration fails or yields no usable device, so the caller
+/// keeps whatever list it already holds. A device whose `device_info()`
+/// fails is left out, as it was when identity was read on every tick.
+#[cfg(all(target_os = "linux", feature = "furiosa-smi-rs"))]
+fn enumerate_devices_rs() -> Option<Vec<RsDevice>> {
+    // Use common MAX_DEVICES constant
+    const MAX_DEVICES: usize = crate::device::readers::common_cache::MAX_DEVICES;
+
+    let devices: Vec<RsDevice> = list_devices()
+        .ok()?
+        .into_iter()
+        .take(MAX_DEVICES)
+        .filter_map(|device| {
+            let info = device.device_info().ok()?;
+            // Build detail HashMap using DetailBuilder
+            let detail = DetailBuilder::new()
+                .insert("serial_number", info.serial())
+                .insert("firmware_version", info.firmware_version().to_string())
+                .insert("architecture", format!("{:?}", info.arch()))
+                .insert("core_count", info.core_num().to_string())
+                .insert("bdf", info.bdf())
+                .insert("numa_node", info.numa_node().to_string())
+                // Add unified AI acceleration library labels
+                .insert_lib_info("PERT", Some(&info.pert_version().to_string()))
+                .build();
+            let static_info = DeviceStaticInfo::with_details(
+                format!("Furiosa {:?}", info.arch()),
+                Some(info.uuid()),
+                detail,
+            );
+            Some(RsDevice {
+                device,
+                static_info,
+            })
+        })
+        .collect();
+    (!devices.is_empty()).then_some(devices)
+}
 
 /// Cached JSON flag: "--format" for RNGD, "--output" for Warboy.
 /// Detected once on first successful call.
@@ -450,33 +625,17 @@ fn create_gpu_info_from_cli_cached(
         0
     });
 
-    let utilization = status
-        .and_then(|s| {
-            s.pe_utilizations
-                .iter()
-                .map(|pe| pe.utilization)
-                .max_by(|a, b| {
-                    // Safe comparison handling NaN values
-                    match (a.is_nan(), b.is_nan()) {
-                        (true, true) => std::cmp::Ordering::Equal,
-                        (true, false) => std::cmp::Ordering::Less,
-                        (false, true) => std::cmp::Ordering::Greater,
-                        (false, false) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
-                    }
-                })
-        })
-        .unwrap_or(0.0);
+    // Card utilization is the PE average, as on the furiosa-smi-rs path;
+    // the per-PE readings ride along in `detail`.
+    let pes = status.map_or(&[][..], |s| s.pe_utilizations.as_slice());
+    let utilization = mean_pe_utilization(pes.iter().map(|pe| pe.utilization));
+    insert_pe_utilization_details(&mut detail, cli_pe_pairs(pes));
 
-    // Get memory from status (RNGD provides per-device DRAM info), fall back to constant
-    let (used_memory, total_memory) = match status.and_then(|s| s.memory.as_ref()) {
-        Some(mem) => {
-            let dram = mem.dram.as_ref();
-            let used = dram.map_or(0, |d| d.used_size);
-            let total = dram.map_or(FURIOSA_HBM3_MEMORY_BYTES, |d| d.total_size);
-            (used, total)
-        }
-        None => (0, FURIOSA_HBM3_MEMORY_BYTES),
-    };
+    // Get memory from status (flat 2026.x layout or nested DRAM), fall back to constant
+    let (used_memory, total_memory) = status
+        .and_then(|s| s.memory.as_ref())
+        .and_then(FuriosaStatusMemory::sizes)
+        .unwrap_or((0, FURIOSA_HBM3_MEMORY_BYTES));
 
     Some(GpuInfo {
         uuid: static_info
@@ -534,13 +693,8 @@ fn extract_first_device_name(dev_name: &str) -> &str {
 
 /// Helper to compute average PE utilization from CoreUtilization (RS API)
 #[cfg(all(target_os = "linux", feature = "furiosa-smi-rs"))]
-fn compute_avg_pe_utilization(utilization: &furiosa_smi_rs::CoreUtilization) -> f64 {
-    let pe_utils = utilization.pe_utilization();
-    if pe_utils.is_empty() {
-        return 0.0;
-    }
-    let sum: f64 = pe_utils.iter().map(|pe| pe.pe_usage_percentage()).sum();
-    sum / pe_utils.len() as f64
+fn compute_avg_pe_utilization(pe_utils: &[furiosa_smi_rs::PeUtilization]) -> f64 {
+    mean_pe_utilization(pe_utils.iter().map(|pe| pe.pe_usage_percentage()))
 }
 
 /// Helper to get the first PE frequency in MHz from CoreFrequency (RS API)
@@ -577,7 +731,14 @@ fn create_gpu_info_from_device_2025_cached(
     detail.insert("governor".to_string(), format!("{governor}"));
     detail.insert("frequency".to_string(), format!("{freq_mhz}MHz"));
 
-    let avg_util = compute_avg_pe_utilization(utilization);
+    let pe_utils = utilization.pe_utilization();
+    let avg_util = compute_avg_pe_utilization(&pe_utils);
+    insert_pe_utilization_details(
+        &mut detail,
+        pe_utils
+            .iter()
+            .map(|pe| (pe.core(), pe.pe_usage_percentage())),
+    );
 
     // TODO: Get memory info - not directly available in 2025.3.0 API
     let (used_memory, total_memory) = (0u64, FURIOSA_HBM3_MEMORY_BYTES);
@@ -603,88 +764,6 @@ fn create_gpu_info_from_device_2025_cached(
         frequency: freq_mhz,
         power_consumption: *power,
         gpu_core_count,
-        // Furiosa RNGD exposes temperature only; no NVML thermal threshold,
-        // P-state, or NVIDIA hardware detail (NUMA/GSP/NvLink/GPM)
-        // equivalents exist for this accelerator.
-        temperature_threshold_slowdown: None,
-        temperature_threshold_shutdown: None,
-        temperature_threshold_max_operating: None,
-        temperature_threshold_acoustic: None,
-        performance_state: None,
-        fan_speed_rpm: None,
-        numa_node_id: None,
-        gsp_firmware_mode: None,
-        gsp_firmware_version: None,
-        nvlink_remote_devices: Vec::new(),
-        gpm_metrics: None,
-        throttle_reasons: None,
-        energy_hw_millijoules: None,
-        remapped_rows: None,
-        nvlink_errors: Vec::new(),
-        utilization_samples: None,
-        xid_event_counts: HashMap::new(),
-        detail,
-    })
-}
-
-#[cfg(all(target_os = "linux", feature = "furiosa-smi-rs"))]
-#[allow(dead_code)]
-#[allow(clippy::too_many_arguments)]
-fn create_gpu_info_from_device_2025(
-    info: &furiosa_smi_rs::DeviceInfo,
-    utilization: &furiosa_smi_rs::CoreUtilization,
-    temperature: &furiosa_smi_rs::DeviceTemperature,
-    power: &f64,
-    governor: &furiosa_smi_rs::GovernorProfile,
-    core_freq: &furiosa_smi_rs::CoreFrequency,
-    time: &str,
-    hostname: &str,
-) -> Option<GpuInfo> {
-    let freq_mhz = first_pe_frequency_mhz(core_freq);
-    let mut detail = HashMap::new();
-
-    // Add device details from DeviceInfo using 2025.3.0 API methods
-    detail.insert("serial_number".to_string(), info.serial());
-    detail.insert(
-        "firmware_version".to_string(),
-        info.firmware_version().to_string(),
-    );
-    detail.insert("architecture".to_string(), format!("{:?}", info.arch()));
-    detail.insert("core_count".to_string(), info.core_num().to_string());
-    detail.insert("bdf".to_string(), info.bdf());
-    detail.insert("numa_node".to_string(), info.numa_node().to_string());
-
-    // Add performance details
-    detail.insert("governor".to_string(), format!("{governor}"));
-    detail.insert("frequency".to_string(), format!("{freq_mhz}MHz"));
-
-    // Add unified AI acceleration library labels using PERT version
-    detail.insert("lib_name".to_string(), "PERT".to_string());
-    detail.insert("lib_version".to_string(), info.pert_version().to_string());
-
-    let avg_util = compute_avg_pe_utilization(utilization);
-
-    // TODO: Get memory info - not directly available in 2025.3.0 API
-    let (used_memory, total_memory) = (0u64, FURIOSA_HBM3_MEMORY_BYTES);
-
-    Some(GpuInfo {
-        uuid: info.uuid(),
-        time: time.to_string(),
-        name: format!("Furiosa {:?}", info.arch()),
-        device_type: "NPU".to_string(),
-        host_id: hostname.to_string(),
-        hostname: hostname.to_string(),
-        instance: hostname.to_string(),
-        utilization: avg_util,
-        ane_utilization: 0.0,
-        dla_utilization: None,
-        tensorcore_utilization: None,
-        temperature: temperature.soc_peak() as u32,
-        used_memory,
-        total_memory,
-        frequency: freq_mhz,
-        power_consumption: *power,
-        gpu_core_count: Some(info.core_num()),
         // Furiosa RNGD exposes temperature only; no NVML thermal threshold,
         // P-state, or NVIDIA hardware detail (NUMA/GSP/NvLink/GPM)
         // equivalents exist for this accelerator.
@@ -762,6 +841,367 @@ fn extract_process_name(cmd: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    /// `furiosa-smi info --format json` for one RNGD, trimmed to the fields
+    /// the reader deserializes.
+    const INFO_JSON: &str = r#"[{"arch":"rngd","dev_name":"npu0",
+        "device_uuid":"09512C86-0702-4303-8F43-434445434443",
+        "device_sn":"RNGDXXXXXXXX","firmware":"2025.3.0","temperature":"39.50C",
+        "power":"38.00 W","core_clock":"500 MHz","governor":"OnDemand",
+        "pci_bdf":"0000:17:00.0","pci_dev":"507:0"}]"#;
+
+    const STATUS_JSON: &str = r#"[{"arch":"rngd","device":"npu0","liveness":"alive",
+        "pe_utilizations":[{"pe_core":0,"pe_utilization":12.5}]}]"#;
+
+    /// furiosa-smi 2026.x `status`: flat memory sizes, no `liveness`.
+    const STATUS_JSON_2026: &str = r#"[{"arch":"RNGD","device":"npu0",
+        "memory":{"used_size":49628814848,"total_size":51002736640,"used_ratio":0.973},
+        "pe_utilizations":[{"pe_core":0,"pe_occupancy":true,"pe_utilization":25.59},
+        {"pe_core":1,"pe_occupancy":false,"pe_utilization":10.0}]}]"#;
+
+    /// Older status shape with sizes nested under `memory.DRAM`.
+    const STATUS_JSON_NESTED: &str = r#"[{"arch":"rngd","device":"npu0",
+        "memory":{"DRAM":{"used_size":1000,"total_size":2000}},
+        "pe_utilizations":[{"pe_core":0,"pe_utilization":12.5}]}]"#;
+
+    type CallLog = Arc<Mutex<Vec<String>>>;
+
+    /// A reader whose `furiosa-smi` is a fake that logs each subcommand and
+    /// answers `info` from `info_answers` in order (the last one repeats).
+    fn fake_reader(info_answers: Vec<Option<&'static str>>) -> (FuriosaNpuReader, CallLog) {
+        fake_reader_with_status(info_answers, STATUS_JSON)
+    }
+
+    /// Like `fake_reader`, but `status` answers with `status_answer`.
+    fn fake_reader_with_status(
+        info_answers: Vec<Option<&'static str>>,
+        status_answer: &'static str,
+    ) -> (FuriosaNpuReader, CallLog) {
+        let calls: CallLog = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&calls);
+        let answers = Mutex::new(VecDeque::from(info_answers));
+        let mut reader = FuriosaNpuReader::with_smi_runner(Box::new(move |subcommand: &str| {
+            log.lock().unwrap().push(subcommand.to_string());
+            match subcommand {
+                "status" => Some(status_answer.to_string()),
+                "info" => {
+                    let mut answers = answers.lock().unwrap();
+                    let answer = if answers.len() > 1 {
+                        answers.pop_front().flatten()
+                    } else {
+                        answers.front().copied().flatten()
+                    };
+                    answer.map(str::to_string)
+                }
+                _ => None,
+            }
+        }));
+        // These tests drive the CLI path whatever the build's default is.
+        reader.collection_method = CollectionMethod::FuriosaSmi;
+        (reader, calls)
+    }
+
+    /// Freeze both coalescing slots of `reader` at `now`.
+    fn set_now(reader: &FuriosaNpuReader, now: std::time::Instant) {
+        reader.info_cli.set_test_now(now);
+        reader.status_cli.set_test_now(now);
+    }
+
+    fn count(calls: &CallLog, subcommand: &str) -> usize {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.as_str() == subcommand)
+            .count()
+    }
+
+    #[test]
+    fn status_2026_flat_memory_is_parsed_from_flat_fields() {
+        let status: Vec<FuriosaSmiStatusJson> = serde_json::from_str(STATUS_JSON_2026).unwrap();
+        let mem = status[0].memory.as_ref().unwrap();
+        assert!(mem.dram.is_none());
+        assert_eq!(mem.sizes(), Some((49_628_814_848, 51_002_736_640)));
+        assert_ne!(mem.sizes().unwrap().1, FURIOSA_HBM3_MEMORY_BYTES);
+        assert_eq!(status[0].pe_utilizations.len(), 2);
+    }
+
+    #[test]
+    fn status_nested_dram_memory_still_parses() {
+        let status: Vec<FuriosaSmiStatusJson> = serde_json::from_str(STATUS_JSON_NESTED).unwrap();
+        assert_eq!(
+            status[0].memory.as_ref().unwrap().sizes(),
+            Some((1000, 2000))
+        );
+    }
+
+    #[test]
+    fn memory_sizes_prefer_flat_and_fill_gaps_sensibly() {
+        let only_used: FuriosaStatusMemory = serde_json::from_str(r#"{"used_size":5}"#).unwrap();
+        assert_eq!(only_used.sizes(), Some((5, FURIOSA_HBM3_MEMORY_BYTES)));
+        let mixed: FuriosaStatusMemory =
+            serde_json::from_str(r#"{"used_size":5,"DRAM":{"used_size":1,"total_size":9}}"#)
+                .unwrap();
+        assert_eq!(mixed.sizes(), Some((5, 9)));
+        let empty: FuriosaStatusMemory = serde_json::from_str(r#"{"used_ratio":0.5}"#).unwrap();
+        assert_eq!(empty.sizes(), None);
+    }
+
+    #[test]
+    fn malformed_flat_memory_sizes_do_not_drop_the_status_list() {
+        let json = r#"[{"arch":"RNGD","device":"npu0",
+            "memory":{"used_size":"n/a","total_size":-1},
+            "pe_utilizations":[{"pe_core":0,"pe_utilization":25.0}]},
+            {"arch":"RNGD","device":"npu1",
+            "memory":{"used_size":1024.0,"total_size":4096},
+            "pe_utilizations":[{"pe_core":0,"pe_utilization":5.0}]}]"#;
+        let status: Vec<FuriosaSmiStatusJson> = serde_json::from_str(json).unwrap();
+        assert_eq!(status.len(), 2);
+        assert_eq!(status[0].memory.as_ref().unwrap().sizes(), None);
+        assert_eq!(status[0].pe_utilizations[0].utilization, 25.0);
+        assert_eq!(
+            status[1].memory.as_ref().unwrap().sizes(),
+            Some((1024, 4096))
+        );
+    }
+
+    #[test]
+    fn get_gpu_info_reports_2026_flat_memory() {
+        let (reader, _calls) = fake_reader_with_status(vec![Some(INFO_JSON)], STATUS_JSON_2026);
+        let rows = reader.get_gpu_info();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].used_memory, 49_628_814_848);
+        assert_eq!(rows[0].total_memory, 51_002_736_640);
+        assert!(rows[0].utilization > 0.0);
+    }
+
+    #[test]
+    fn get_gpu_info_reports_nested_dram_memory() {
+        let (reader, _calls) = fake_reader_with_status(vec![Some(INFO_JSON)], STATUS_JSON_NESTED);
+        let rows = reader.get_gpu_info();
+        assert_eq!(rows[0].used_memory, 1000);
+        assert_eq!(rows[0].total_memory, 2000);
+    }
+
+    #[test]
+    fn first_tick_runs_info_once_and_status_once() {
+        let (reader, calls) = fake_reader(vec![Some(INFO_JSON)]);
+
+        let rows = reader.get_gpu_info();
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "Furiosa RNGD");
+        assert_eq!(rows[0].uuid, "09512C86-0702-4303-8F43-434445434443");
+        assert_eq!(rows[0].utilization, 12.5);
+        assert_eq!(count(&calls, "info"), 1);
+        assert_eq!(count(&calls, "status"), 1);
+    }
+
+    #[test]
+    fn a_repeat_within_the_window_does_not_spawn_again() {
+        let (reader, calls) = fake_reader(vec![Some(INFO_JSON)]);
+        let t0 = std::time::Instant::now();
+
+        set_now(&reader, t0);
+        assert_eq!(reader.get_gpu_info().len(), 1);
+        set_now(
+            &reader,
+            t0 + COALESCE_WINDOW - std::time::Duration::from_millis(1),
+        );
+        assert_eq!(reader.get_gpu_info().len(), 1);
+
+        assert_eq!(count(&calls, "info"), 1);
+        assert_eq!(count(&calls, "status"), 1);
+
+        // The next tick spawns both again.
+        set_now(&reader, t0 + COALESCE_WINDOW);
+        assert_eq!(reader.get_gpu_info().len(), 1);
+        assert_eq!(count(&calls, "info"), 2);
+        assert_eq!(count(&calls, "status"), 2);
+    }
+
+    #[test]
+    fn a_failed_first_info_does_not_hide_devices_for_good() {
+        let (reader, calls) = fake_reader(vec![None, Some(INFO_JSON)]);
+        // Both calls in one window: only the failed `info` is retried.
+        set_now(&reader, std::time::Instant::now());
+
+        assert!(reader.get_gpu_info().is_empty());
+        // The failed `info` cached neither a result nor an empty static map.
+        assert!(reader.device_static_info_cli.get().is_none());
+
+        let rows = reader.get_gpu_info();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "Furiosa RNGD");
+        assert_eq!(count(&calls, "info"), 2);
+        assert_eq!(count(&calls, "status"), 1);
+    }
+
+    #[test]
+    fn an_empty_first_info_is_not_cached_as_the_static_map() {
+        let (reader, _calls) = fake_reader(vec![Some("[]"), Some(INFO_JSON)]);
+
+        assert!(reader.get_gpu_info().is_empty());
+        assert!(reader.device_static_info_cli.get().is_none());
+    }
+
+    fn status_with(pes: Vec<FuriosaPeUtilization>) -> FuriosaSmiStatusJson {
+        FuriosaSmiStatusJson {
+            device: "npu0".to_string(),
+            memory: None,
+            pe_utilizations: pes,
+        }
+    }
+
+    fn pe(core: Option<u32>, utilization: f64) -> FuriosaPeUtilization {
+        FuriosaPeUtilization {
+            pe_core: core,
+            utilization,
+        }
+    }
+
+    /// Build one CLI row from `status` with the `INFO_JSON` device.
+    fn cli_row(status: Option<&FuriosaSmiStatusJson>) -> GpuInfo {
+        let devices: Vec<FuriosaSmiInfoJson> = serde_json::from_str(INFO_JSON).unwrap();
+        let static_map = build_static_info_cli(&devices);
+        create_gpu_info_from_cli_cached(&static_map["npu0"], &devices[0], status, "t", "host")
+            .unwrap()
+    }
+
+    /// Issue #536: both paths report the card as the PE average. The CLI
+    /// builder and `mean_pe_utilization` (which the furiosa-smi-rs wrapper
+    /// maps `pe_usage_percentage()` into) agree on the same readings,
+    /// including a NaN, and neither reports the busiest PE.
+    #[test]
+    fn furiosa_cli_average_equals_rs_average_and_skips_nan() {
+        let values = [25.59, 10.0, f64::NAN, 80.0];
+        let status = status_with(
+            values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| pe(Some(i as u32), *v))
+                .collect(),
+        );
+        let row = cli_row(Some(&status));
+        let rs_average = mean_pe_utilization(values.iter().copied());
+
+        let expected = (25.59 + 10.0 + 80.0) / 3.0;
+        assert!((rs_average - expected).abs() < 1e-9, "{rs_average}");
+        assert_eq!(row.utilization, rs_average);
+        assert_ne!(
+            row.utilization, 80.0,
+            "the card must not read as its busiest PE"
+        );
+    }
+
+    #[test]
+    fn furiosa_mean_pe_utilization_is_zero_without_a_finite_reading() {
+        assert_eq!(mean_pe_utilization([]), 0.0);
+        assert_eq!(mean_pe_utilization([f64::NAN, f64::INFINITY]), 0.0);
+        assert_eq!(mean_pe_utilization([10.0, 20.0]), 15.0);
+    }
+
+    #[test]
+    fn furiosa_mean_pe_utilization_clamps_out_of_range_readings() {
+        // 150 -> 100 and -5 -> 0, matching the per-PE detail keys.
+        assert_eq!(mean_pe_utilization([150.0, -5.0]), 50.0);
+        assert_eq!(mean_pe_utilization([150.0]), 100.0);
+        assert_eq!(mean_pe_utilization([-5.0, f64::NAN]), 0.0);
+    }
+
+    /// Issue #536: an empty or missing PE list reads as an idle card with no
+    /// per-PE keys.
+    #[test]
+    fn furiosa_empty_pe_utilizations_report_zero_utilization() {
+        for row in [cli_row(Some(&status_with(Vec::new()))), cli_row(None)] {
+            assert_eq!(row.utilization, 0.0);
+            assert!(
+                !row.detail.keys().any(|k| k.starts_with("pe_utilization_")),
+                "{:?}",
+                row.detail
+            );
+        }
+    }
+
+    /// Issue #536: the CLI path writes one two-decimal key per `pe_core`.
+    #[test]
+    fn furiosa_cli_writes_per_pe_detail_keys() {
+        let (reader, _calls) = fake_reader_with_status(vec![Some(INFO_JSON)], STATUS_JSON_2026);
+        let rows = reader.get_gpu_info();
+        let detail = &rows[0].detail;
+        assert_eq!(detail["pe_utilization_0"], "25.59");
+        assert_eq!(detail["pe_utilization_1"], "10.00");
+        assert_eq!(rows[0].utilization, (25.59 + 10.0) / 2.0);
+    }
+
+    /// Without `pe_core` (unverified Warboy layout) the list position names
+    /// the PE; a malformed `pe_core` falls back the same way and does not
+    /// drop the status list.
+    #[test]
+    fn furiosa_cli_uses_list_position_when_pe_core_is_absent_or_malformed() {
+        let json = r#"[{"device":"npu0","pe_utilizations":[
+            {"utilization":30.0},{"utilization":40.0},
+            {"pe_core":"x","utilization":50.0},{"pe_core":-1,"utilization":60.0}]}]"#;
+        let status: Vec<FuriosaSmiStatusJson> = serde_json::from_str(json).unwrap();
+        assert_eq!(status[0].pe_utilizations.len(), 4);
+        assert!(
+            status[0]
+                .pe_utilizations
+                .iter()
+                .all(|pe| pe.pe_core.is_none())
+        );
+
+        let row = cli_row(Some(&status[0]));
+        assert_eq!(row.detail["pe_utilization_0"], "30.00");
+        assert_eq!(row.detail["pe_utilization_1"], "40.00");
+        assert_eq!(row.detail["pe_utilization_2"], "50.00");
+        assert_eq!(row.detail["pe_utilization_3"], "60.00");
+    }
+
+    /// The shared `(core, pct)` builder the furiosa-smi-rs path feeds from
+    /// `PeUtilization::core()` / `pe_usage_percentage()`: clamps, skips
+    /// non-finite readings and out-of-range cores, and keeps the later of a
+    /// repeated core.
+    #[test]
+    fn furiosa_rs_pe_builder_applies_the_shared_rules() {
+        let mut detail = HashMap::new();
+        insert_pe_utilization_details(
+            &mut detail,
+            [
+                (0, 25.594),
+                (1, 150.0),
+                (2, -5.0),
+                (3, f64::NAN),
+                (4, 1.0),
+                (4, 2.0),
+                (MAX_PE_UTILIZATION_ENTRIES as u32, 9.0),
+            ],
+        );
+        let mut keys: Vec<_> = detail.iter().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                (&"pe_utilization_0".to_string(), &"25.59".to_string()),
+                (&"pe_utilization_1".to_string(), &"100.00".to_string()),
+                (&"pe_utilization_2".to_string(), &"0.00".to_string()),
+                (&"pe_utilization_4".to_string(), &"2.00".to_string()),
+            ]
+        );
+    }
+
+    /// A core at or above the cap gets no key but still counts toward the
+    /// card average.
+    #[test]
+    fn furiosa_out_of_range_core_counts_toward_the_average_only() {
+        let status = status_with(vec![pe(Some(0), 10.0), pe(Some(500), 30.0)]);
+        let row = cli_row(Some(&status));
+        assert_eq!(row.utilization, 20.0);
+        assert!(row.detail.contains_key("pe_utilization_0"));
+        assert!(!row.detail.contains_key("pe_utilization_500"));
+    }
 
     #[test]
     fn test_extract_first_device_name_rngd_format() {

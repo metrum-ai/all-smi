@@ -76,14 +76,8 @@ physical id	: 0"#;
 
 #[test]
 fn test_parse_cpu_stat() {
-    let stat_content = r#"cpu  10000 0 20000 70000 0 0 0 0 0 0
-cpu0 2500 0 5000 17500 0 0 0 0 0 0
-cpu1 2500 0 5000 17500 0 0 0 0 0 0
-cpu2 2500 0 5000 17500 0 0 0 0 0 0
-cpu3 2500 0 5000 17500 0 0 0 0 0 0"#;
-
     let reader = LinuxCpuReader::new();
-    let result = reader.parse_cpu_stat(stat_content, 1);
+    let result = reader.parse_cpu_stat(1);
     assert!(result.is_ok());
 
     let (overall_util, socket_info, core_utils) = result.unwrap();
@@ -574,4 +568,14 @@ fn topology_builder_drops_implausible_cpu_ids() {
     assert_eq!(topology.tier_index_for(1), Some(0));
     assert_eq!(topology.tier_index_for(u32::MAX), None);
     assert_counts_match_assignments(&topology);
+}
+
+#[test]
+fn first_refresh_waits_for_sysinfo_only_once() {
+    let reader = LinuxCpuReader::new();
+    let mut waits = Vec::new();
+    for _ in 0..3 {
+        reader.refresh_cpu_usage(|duration| waits.push(duration));
+    }
+    assert_eq!(waits, [sysinfo::MINIMUM_CPU_UPDATE_INTERVAL]);
 }

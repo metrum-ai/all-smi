@@ -36,6 +36,7 @@ use nvml_wrapper::Nvml;
 use nvml_wrapper::enum_wrappers::device::HostVgpuMode;
 use nvml_wrapper::error::{nvml_try, nvml_try_count};
 
+use crate::device::readers::nvidia_hardware::NotSupportedSkipSet;
 use crate::device::types::{VgpuHostInfo, VgpuInfo};
 use crate::utils::get_hostname;
 
@@ -58,27 +59,16 @@ fn host_mode_label(mode: HostVgpuMode) -> &'static str {
     }
 }
 
-/// Numeric encoding of the host vGPU mode for Prometheus. Matches the C enum
-/// values in NVML headers so that downstream dashboards can correlate the
-/// gauge with the `host_mode` label.
-///
-/// Used by the exporter in `api/metrics/vgpu.rs` via its string-based
-/// mirror — this function is the canonical source in Rust-land.
-#[allow(dead_code)] // Consumed only by tests; exporter mirrors the mapping on strings.
-fn host_mode_code(mode: HostVgpuMode) -> u32 {
-    match mode {
-        HostVgpuMode::NonSriov => 0,
-        HostVgpuMode::Sriov => 1,
-    }
-}
-
 /// Collect vGPU information for every physical NVIDIA GPU on the host.
 ///
 /// Returns an empty vector when:
 /// * NVML reports zero devices.
 /// * No device responds to `vgpu_host_mode()` (bare-metal host or driver
 ///   too old to expose the vGPU API family).
-pub fn collect_vgpu_info(nvml: &Nvml) -> Vec<VgpuHostInfo> {
+///
+/// `skip` holds the device indices that already answered `NotSupported`;
+/// they are not probed again (see [`NotSupportedSkipSet`]).
+pub fn collect_vgpu_info(nvml: &Nvml, skip: &NotSupportedSkipSet) -> Vec<VgpuHostInfo> {
     let mut out = Vec::new();
 
     let device_count = match nvml.device_count() {
@@ -89,6 +79,9 @@ pub fn collect_vgpu_info(nvml: &Nvml) -> Vec<VgpuHostInfo> {
     let hostname = get_hostname();
 
     for index in 0..device_count {
+        if skip.contains(index) {
+            continue;
+        }
         let device = match nvml.device_by_index(index) {
             Ok(d) => d,
             Err(_) => continue,
@@ -96,7 +89,7 @@ pub fn collect_vgpu_info(nvml: &Nvml) -> Vec<VgpuHostInfo> {
 
         // Probe whether this device is vGPU-capable. `NotSupported` is the
         // normal response on bare-metal; we intentionally do not log.
-        let host_mode = match device.vgpu_host_mode() {
+        let host_mode = match skip.observe(index, device.vgpu_host_mode()) {
             Ok(m) => m,
             Err(_) => continue,
         };
@@ -344,11 +337,5 @@ mod tests {
     fn host_mode_label_maps_known_variants() {
         assert_eq!(host_mode_label(HostVgpuMode::NonSriov), "NonSriov");
         assert_eq!(host_mode_label(HostVgpuMode::Sriov), "Sriov");
-    }
-
-    #[test]
-    fn host_mode_code_is_stable() {
-        assert_eq!(host_mode_code(HostVgpuMode::NonSriov), 0);
-        assert_eq!(host_mode_code(HostVgpuMode::Sriov), 1);
     }
 }

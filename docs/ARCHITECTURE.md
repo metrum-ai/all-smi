@@ -70,11 +70,11 @@ The architecture extensively leverages proven design patterns:
 
 ```
 src/
-├── traits/           # Core trait definitions (Strategy interfaces)
+├── traits/           # Mock generator interface for the mock server
 ├── device/           # Hardware abstraction layer
 │   ├── readers/      # Platform-specific implementations
 │   └── common/       # Shared device utilities
-├── metrics/          # Data aggregation and analysis
+├── metrics/          # Energy accounting and GPU reading helpers
 ├── view/             # TUI orchestration and lifecycle
 │   └── data_collection/  # Strategy pattern implementation
 ├── ui/               # Rendering and widget system
@@ -89,7 +89,7 @@ src/
 ### Module Responsibilities
 
 - **Device Layer**: Hardware abstraction through traits (`GpuReader`, `CpuReader`, `MemoryReader`)
-- **Metrics Layer**: Data aggregation, trend analysis, and health monitoring
+- **Metrics Layer**: Energy accounting, its write-ahead log, and aggregations over GPU fields that can be absent
 - **View Layer**: Application lifecycle management and async task coordination
 - **UI Layer**: Terminal rendering with differential updates
 - **Network Layer**: Robust HTTP client with retry logic and security validations
@@ -113,6 +113,10 @@ NetworkClient → Remote /metrics endpoints → MetricsParser → Shared AppStat
 ```
 DataCollector → Device Readers → API State → HTTP Handlers → Prometheus Export
 ```
+
+One collection task (`src/api/collection_loop.rs`) is the only producer. Each tick runs the whole read phase (every device reader and the disk capacity refresh) in a single `spawn_blocking` task, so no reader runs on an async worker, and ticks come from `tokio::time::interval`, so their spacing does not include the collection time. The async half of the tick integrates energy, renders the Prometheus exposition once into `AppState::metrics_body`, and publishes the frame on the `FrameBus`. The HTTP handlers do no per-request work on that data: `/metrics` clones the stored body, and `/events` and `/snapshot` share one serialized JSON body per frame and `?include=` filter (`FrameBus::body_for`). The exposition is written through one `MetricBuilder` that groups samples by metric family, so each family has one `# HELP`, one `# TYPE`, and contiguous samples regardless of how many devices or exporters feed it.
+
+`/snapshot` serves the published frame. When that frame is missing or older than two intervals it waits up to one interval for the next publish, and only then collects for itself through a collector built once per process (`src/api/snapshot_fallback.rs`). That fallback and `all-smi record` both collect through `snapshot::collect_once_gated` with a long-lived `SectionGate`: a reader that hangs keeps one blocking thread, and later collections report the section as `busy` instead of starting another call into it.
 
 ### Unix Domain Socket Support
 
@@ -152,13 +156,9 @@ The architecture uses `Arc<Mutex<AppState>>` for thread-safe state sharing:
 
 ### Primary Trait Definitions
 
-```rust
-// Core data collection abstraction
-pub trait DataCollector: Send + Sync {
-    type Data;
-    async fn collect(&self) -> Result<Self::Data>;
-}
+The device readers in `src/device/traits.rs` are the core abstraction. Each platform backend implements them, and local collection in both the TUI and the API server goes through them.
 
+```rust
 // Device-specific readers
 pub trait GpuReader: Send + Sync {
     fn get_gpu_info(&self) -> Vec<GpuInfo>;
@@ -173,18 +173,17 @@ pub trait MemoryReader: Send + Sync {
     fn get_memory_info(&self) -> Vec<MemoryInfo>;
 }
 
-// Export formatting strategy
-pub trait MetricsExporter: Send + Sync {
-    fn export(&self, data: &MetricsData, format: ExportFormat) -> Result<String>;
+pub trait ChassisReader: Send + Sync {
+    fn get_chassis_info(&self) -> Option<ChassisInfo>;
 }
 ```
 
+Local and remote collection share the `DataCollectionStrategy` trait in `src/view/data_collection/strategy.rs`, described under [Strategy Pattern for Data Collection](#strategy-pattern-for-data-collection).
+
 ### Trait Design Principles
 
-- **Associated Types**: Enable zero-cost abstractions while maintaining type safety
 - **Send + Sync Bounds**: Ensure thread safety for async environments
 - **Strategy Composition**: Traits can be combined for complex behaviors
-- **Error Propagation**: Consistent Result types for error handling
 
 ## Platform-Specific Implementations
 
@@ -200,6 +199,7 @@ pub trait MetricsExporter: Send + Sync {
 #### NVIDIA (`src/device/readers/nvidia.rs`)
 - Primary: NVML library for direct GPU access
 - Fallback: `nvidia-smi` command parsing
+- Shared NVML handle (`nvml_handle.rs`): one `Arc<Nvml>` serves every reader and the doctor check for the life of the process, and `libnvidia-ml` is pinned with an extra never-closed `dlopen`, because each NVML init followed by a library unload leaks an `eventfd` (#488). After a failed init the handle is not retried until a back-off expires (30 s, doubling to 5 min, reset on success), so a host where NVML cannot start goes straight to `nvidia-smi` instead of re-running init on every poll (#489). A handle whose `device_count()` fails is replaced once immediately, and a freshly initialised handle that is already dead counts as a failed init and enters the same back-off. A failed library pin (driver installed after start) is retried at the next init attempt. On Windows the pin loads `nvml.dll` only from System32 or, failing that, by absolute path from `%ProgramFiles%\NVIDIA Corporation\NVSMI`, and because Windows resolves a later bare-name load to an already loaded module, that trusted copy is the one `nvml-wrapper` uses; when neither exists nothing is pinned and the bare-name load proceeds as before. Init runs outside the slot's state lock behind a separate init gate: a reader that finds another thread initialising gets an "in progress" error at once (not cached, no back-off, NVML status untouched) and uses `nvidia-smi` for that poll, while `doctor` calls a probe that waits for the gate and ignores the back-off, so it never reports a cached failure as current.
 - Supports multi-GPU configurations
 - Includes CUDA process tracking
 - SoC handling (`nvidia_soc.rs`): GB10 and RTX Spark N1X GPUs are reported with unified memory and no PCIe stub metrics; the N1X NPU (NVML `DLA-*` handle) is folded into its GPU row as `dla_utilization` plus `dla_*` detail keys instead of getting a device row; its engine clock comes from D3DKMT node performance data (`nvidia_dla_clock.rs`) because NVML reports none
@@ -262,7 +262,7 @@ pub trait MetricsExporter: Send + Sync {
 
 #### Windows (`src/device/cpu_windows.rs`, `src/device/windows_temp/`)
 - WMI for processor information (MaxClockSpeed, cache sizes, socket count)
-- Thread-local WMI connections for efficiency
+- One dedicated WMI worker thread (`src/device/windows_wmi_worker.rs`) owns the COM-initialised connections, keyed by namespace; readers submit closures with a 5 s timeout. Static probes (`Win32_Processor`, `Win32_VideoController`) are cached via `CachedProbe`, and the temperature chain applies per-source backoff after repeated failures (`src/device/windows_temp_chain.rs`)
 - Temperature monitoring via fallback chain:
   1. **MSAcpi_ThermalZoneTemperature**: Standard ACPI thermal zones (root\WMI namespace)
   2. **AMD Ryzen Master SDK**: FFI integration with `AMDRyzenMasterMonitoringDLL.dll`
@@ -293,22 +293,34 @@ mod nvidia_jetson;
 #### Connection Pool Configuration
 - **Pool Size**: 200 idle connections per host
 - **Keep-Alive**: TCP keepalive for persistent connections
-- **Timeout**: 5-second request timeout
-- **Concurrency**: Limited to 64 simultaneous connections
+- **Timeouts**: 1-second connect timeout and 3-second request timeout per attempt, inside a 4-second budget for the whole scrape tick, so one attempt always ends before the tick deadline
+- **Concurrency**: Limited to 128 simultaneous connections; each tick spawns one task per configured host, so concurrency follows hostfile reloads
 
 #### Resilience Features
 
 1. **Retry Logic**
-   - 3 attempts with exponential backoff
-   - Delays: 50ms → 100ms → 150ms
-   - Automatic failure recovery
+   - Fast failures (connection refused, HTTP 5xx) retry up to 3 attempts with 50ms and 100ms pauses; a timeout is not retried
+   - Hosts still pending at the tick deadline are reported `timeout` (not left at their previous status) and count as failures
 
-2. **Connection Staggering**
+2. **Per-host Backoff** (`network/host_backoff.rs`)
+   - After the second consecutive failure a host is skipped for `min(2 s * 2^(failures - 2), 60 s)` and reported `backing-off`; one success clears it
+   - The state lives in `NetworkClient`, so `record --source=remote` backs off the same way; hosts removed from the configuration drop their entry
+   - A tick with a dead host in backoff ends when the live hosts answer instead of waiting out the budget
+
+3. **Off-loop Parsing**
+   - Each host task parses its own body (bodies over 64 KiB on the blocking pool), so the collector loop only merges results
+   - Lines are split by `parsing::prometheus::split_prometheus_line` and labels borrow from the body (`network/prometheus_labels.rs`), so a typical line allocates nothing; label strings up to 32 KiB are accepted and dropped over-long lines are reported once per scrape through `tracing`
+
+4. **Hostfile Reload** (`view/data_collection/hostfile.rs`)
+   - The view re-checks the hostfile each tick with one async `metadata` call and re-reads it only when its modification time or length changed; a read failure keeps the previous host list and logs through `tracing`
+   - Tabs, statuses, and the Users coverage count follow the reloaded host list; `--hosts` and hostfile hosts are merged and de-duplicated by `host:port`
+
+5. **Connection Staggering**
    - 500ms delays for 100+ nodes
    - Prevents overwhelming system listen queues
    - Respects `kern.ipc.somaxconn` limits
 
-3. **Adaptive Behavior**
+6. **Adaptive Behavior**
    - Update intervals: 2-6 seconds based on cluster size
    - Dynamic timeout adjustments
    - Graceful degradation on failures
@@ -518,8 +530,10 @@ impl Drop for TerminalState {
 
 ```rust
 pub const DEFAULT_UPDATE_INTERVAL: u64 = 3;
-pub const MAX_CONCURRENT_CONNECTIONS: usize = 64;
-pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 128;
+pub const CONNECTION_TIMEOUT_SECS: u64 = 3;     // per request attempt
+pub const CONNECT_TIMEOUT_MS: u64 = 1000;       // per TCP connect
+pub const REMOTE_SCRAPE_BUDGET_MS: u64 = 4000;  // per scrape tick
 pub const MAX_HISTORY_SIZE: usize = 60;
 ```
 
@@ -581,6 +595,8 @@ level_zero = []
    required-features = ["mock"]
    ```
 
+Both binaries link the `all_smi` library instead of compiling their own copy of the module tree. `src/main.rs` declares only the `config_cmd` module and imports everything else with `use all_smi::...`; the modules only it drives (`view`, `record`, `common::cache_migration`) are compiled into the library behind the `cli` feature and hidden from the rendered docs with `#[doc(hidden)]`. `src/bin/all-smi-mock-server.rs` keeps its `mock` module local the same way.
+
 ### Platform Dependencies
 
 ```toml
@@ -634,8 +650,6 @@ pub trait DataCollectionStrategy: Send + Sync {
         data: CollectionData,
         config: &CollectionConfig
     );
-    fn strategy_type(&self) -> &str;
-    async fn is_ready(&self) -> bool;
 }
 ```
 
@@ -643,7 +657,6 @@ The trait defines a unified interface for all data collection strategies, enabli
 - Polymorphic behavior through dynamic dispatch
 - Consistent error handling via `CollectionResult`
 - Flexible state updates
-- Strategy identification for logging
 
 ##### 2. Concrete Strategy Implementations
 
@@ -794,7 +807,7 @@ collector.update_state(app_state, data, &config).await;
 - **Staggered Connections**: 500ms spread for 100+ nodes
 - **Connection Pool**: 200 idle connections per host
 - **TCP Keepalive**: Maintains persistent connections
-- **Retry Logic**: 3 attempts with exponential backoff
+- **Retry Logic**: 3 attempts for fast failures, no retry after a timeout, per-host backoff after repeated failures
 
 ### 5. Input Validation
 - **Hostfile Limits**:
@@ -954,7 +967,7 @@ The Strategy pattern implementation integrates seamlessly with the existing arch
 ### Data Processing
 - **serde**: High-performance serialization
 - **regex**: Compiled pattern matching
-- **chrono**: Comprehensive datetime handling
+- **jiff**: Date and time handling (timestamps, local time formatting)
 
 ### UI/Terminal
 - **crossterm**: Cross-platform terminal control

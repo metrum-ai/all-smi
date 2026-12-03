@@ -49,17 +49,20 @@ pub mod nvidia_xid;
 // for the same reason as `windows_gpu_perf` below.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) mod nvidia_dla_clock;
+// Back-off shared by the two `nvidia-smi` fallback queries (#502).
+pub(crate) mod nvidia_smi_fallback;
 pub(crate) mod nvidia_soc;
 // WDDM per-process memory for NVIDIA; compiled under `test` everywhere.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) mod nvidia_wddm;
+// One process-wide NVML handle and the pinned libnvidia-ml (#488, #489).
+pub(crate) mod nvml_handle;
+pub(crate) mod nvml_pin;
 pub mod rebellions;
 #[cfg(target_os = "linux")]
 pub mod tpu_grpc;
 #[cfg(target_os = "linux")]
 pub mod tpu_info_runner;
-#[cfg(target_os = "linux")]
-pub mod tpu_pjrt;
 #[cfg(target_os = "linux")]
 pub mod tpu_sysfs;
 
@@ -133,6 +136,11 @@ pub mod intel_gpu_sysfs;
 
 #[cfg(target_os = "windows")]
 pub mod intel_gpu_windows;
+
+// Cached `Win32_VideoController` rows shared by the AMD and Intel Windows
+// readers (issue #501).
+#[cfg(target_os = "windows")]
+pub mod windows_video_controller;
 
 // Vendor-neutral Windows GPU metrics (DXGI + PDH).
 //

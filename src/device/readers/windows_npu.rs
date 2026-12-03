@@ -29,7 +29,9 @@ impl GpuReader for WindowsNpuReader {
     fn get_gpu_info(&self) -> Vec<GpuInfo> {
         let snapshot = windows_gpu_perf::snapshot();
         let hostname = crate::utils::get_hostname();
-        let time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let time = jiff::ZonedDateTime::now()
+            .strftime("%Y-%m-%d %H:%M:%S")
+            .to_string();
         snapshot
             .npus
             .iter()

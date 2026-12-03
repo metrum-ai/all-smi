@@ -26,7 +26,7 @@ pub struct GpuMetrics {
     pub power_consumption_watts: f32,
     pub frequency_mhz: u32,
     pub ane_utilization_watts: f32, // ANE power consumption in watts (Apple Silicon only)
-    #[allow(dead_code)]
+    #[allow(dead_code)] // Not read by the mock server; left for a mock-specific cleanup.
     pub thermal_pressure_level: Option<String>, // Thermal pressure level (Apple Silicon only)
 }
 
@@ -126,6 +126,15 @@ impl GpuMetrics {
                 // Furiosa at idle is around 40-41W
                 40.0 + rng.random_range(-1.0..2.0) + (self.utilization * 0.01 * 140.0)
             }
+            super::PlatformType::AmdGpu => {
+                crate::mock::templates::amd_gpu::amd_power_watts(self.utilization, &mut rng)
+            }
+            super::PlatformType::Gaudi => {
+                crate::mock::templates::gaudi::gaudi_power_watts(self.utilization, &mut rng)
+            }
+            super::PlatformType::Jetson => {
+                crate::mock::templates::jetson::jetson_power_watts(self.utilization, &mut rng)
+            }
             _ => (base_power
                 + util_power_contribution
                 + memory_power_contribution
@@ -140,6 +149,12 @@ impl GpuMetrics {
                 // Furiosa runs cooler, 35-39°C at idle
                 (35.0 + rng.random_range(0.0..4.0) + (self.utilization * 0.01 * 20.0))
                     .clamp(35.0, 70.0) as u32
+            }
+            super::PlatformType::AmdGpu => {
+                crate::mock::templates::amd_gpu::amd_temperature_celsius(self.utilization, &mut rng)
+            }
+            super::PlatformType::Gaudi => {
+                crate::mock::templates::gaudi::gaudi_temperature_celsius(self.utilization, &mut rng)
             }
             _ => {
                 let base_temp = 45.0;
@@ -156,6 +171,9 @@ impl GpuMetrics {
             super::PlatformType::Furiosa => {
                 // Furiosa RNGD runs at fixed 500MHz
                 500
+            }
+            super::PlatformType::Jetson => {
+                crate::mock::templates::jetson::jetson_frequency_mhz(self.utilization, &mut rng)
             }
             _ => {
                 // Other platforms: correlate with utilization (higher util = higher freq)

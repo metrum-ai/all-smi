@@ -16,7 +16,7 @@
 //!
 //! This module provides a modular architecture for:
 //! - Process lifecycle management
-//! - Data storage with circular buffering
+//! - Latest-snapshot storage, parsed once per snapshot
 //! - Background data collection
 //! - Configuration management
 //! - CSV output parsing
@@ -29,7 +29,6 @@ mod process;
 mod store;
 
 // Re-export public types and functions
-#[allow(unused_imports)]
 pub use manager::{
     get_hlsmi_manager, has_hlsmi_data, initialize_hlsmi_manager, shutdown_hlsmi_manager,
 };

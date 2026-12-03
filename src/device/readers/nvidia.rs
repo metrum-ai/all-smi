@@ -17,7 +17,7 @@
 
 use crate::device::GpuReader;
 use crate::device::common::constants::BYTES_PER_MB;
-use crate::device::common::{execute_command_default, parse_csv_line};
+use crate::device::common::parse_csv_line;
 use crate::device::process_list::{get_all_processes, merge_gpu_processes};
 use crate::device::readers::common_cache::{DetailBuilder, DeviceStaticInfo, MAX_DEVICES};
 use crate::device::readers::detail_keys;
@@ -27,8 +27,12 @@ use crate::device::readers::nvidia_extras::{
     collect_utilization_samples,
 };
 use crate::device::readers::nvidia_gpm::GpmState;
-use crate::device::readers::nvidia_hardware::{HardwareDetailCache, collect_nvlink_remote_devices};
+use crate::device::readers::nvidia_hardware::{
+    HardwareDetailCache, NotSupportedSkipSet, collect_nvlink_remote_devices,
+};
+
 use crate::device::readers::nvidia_mig::collect_mig_info;
+use crate::device::readers::nvidia_smi_fallback::run_nvidia_smi_fallback;
 use crate::device::readers::nvidia_soc::{
     DlaReading, MemoryClass, NvmlDeviceKind, apply_dla_reading, c2c_enabled, classify_memory,
     classify_nvml_device, dla_engine_clocks, is_soc_device_name, pair_dla_with_gpu, raw_brand,
@@ -36,15 +40,18 @@ use crate::device::readers::nvidia_soc::{
 };
 use crate::device::readers::nvidia_vgpu::collect_vgpu_info;
 use crate::device::readers::nvidia_xid::{ensure_xid_watcher_started, xid_counts_for};
+use crate::device::readers::nvml_handle::{SharedNvmlError, shared_nvml};
 use crate::device::types::{GpuInfo, MigGpuInfo, ProcessInfo, VgpuHostInfo};
 use crate::utils::{get_hostname, with_global_system};
-use chrono::Local;
 use nvml_wrapper::enum_wrappers::device::{PerformanceState, TemperatureThreshold};
 use nvml_wrapper::enums::device::{DeviceArchitecture, UsedGpuMemory};
-use nvml_wrapper::error::NvmlError;
 use nvml_wrapper::{Nvml, cuda_driver_version_major, cuda_driver_version_minor};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
+
+/// Name used when NVML cannot report one. A cached static name equal to this
+/// is treated as "not read yet" and queried again.
+const UNKNOWN_GPU_NAME: &str = "Unknown GPU";
 
 // Global status for NVML error messages
 static NVML_STATUS: Mutex<Option<String>> = Mutex::new(None);
@@ -105,6 +112,12 @@ pub struct NvidiaGpuReader {
     hardware_details: HardwareDetailCache,
     /// Previous GPM sample handles per GPU UUID for the two-sample handshake.
     gpm_state: GpmState,
+    /// Device indices whose `vgpu_host_mode()` answered `NotSupported`
+    /// (every GPU on a bare-metal host). They are not probed again.
+    vgpu_not_supported: NotSupportedSkipSet,
+    /// Device indices whose `mig_mode()` answered `NotSupported`. A GPU
+    /// reporting MIG disabled is not in here and is probed every poll.
+    mig_not_supported: NotSupportedSkipSet,
 }
 
 /// Map the NVML [`PerformanceState`] enum to the integer used by the
@@ -142,6 +155,11 @@ impl Default for NvidiaGpuReader {
 
 impl NvidiaGpuReader {
     pub fn new() -> Self {
+        // Initialise the process-wide NVML handle up front, as the reader
+        // did when it owned its own handle. Every reader shares it, so a
+        // second reader (a second `AllSmi`) costs no extra NVML init, and
+        // dropping a reader does not shut NVML down (#488).
+        let _ = super::nvidia_nvml::serialized(shared_nvml);
         Self {
             driver_version: OnceLock::new(),
             cuda_version: OnceLock::new(),
@@ -149,6 +167,8 @@ impl NvidiaGpuReader {
             thermal_thresholds: Mutex::new(HashMap::new()),
             hardware_details: HardwareDetailCache::new(),
             gpm_state: GpmState::new(),
+            vgpu_not_supported: NotSupportedSkipSet::new(),
+            mig_not_supported: NotSupportedSkipSet::new(),
         }
     }
 
@@ -219,17 +239,17 @@ impl NvidiaGpuReader {
     }
 
     /// Execute a closure with the process-wide NVML handle.
-    /// Initialization failures remain retryable through `shared_nvml`.
-    fn with_nvml<F, T>(&self, f: F) -> Result<T, NvmlError>
+    ///
+    /// [`shared_nvml`] re-initialises a handle that stopped answering
+    /// (driver reload), and after a failed init it returns the cached error
+    /// without touching NVML until its back-off expires, so a host where
+    /// NVML cannot start does not retry on every poll (#489). Every NVML
+    /// entry point of this reader goes through here.
+    fn with_nvml<F, T>(&self, f: F) -> Result<T, SharedNvmlError>
     where
-        F: FnOnce(&Nvml) -> T,
+        F: FnOnce(&std::sync::Arc<Nvml>) -> T,
     {
-        // Serialize the complete query, not only initialization: GPM sample
-        // operations can crash when interleaved with other NVML calls.
-        super::nvidia_nvml::with_shared_nvml(|nvml| {
-            nvml.device_count()?;
-            Ok(f(nvml))
-        })?
+        super::nvidia_nvml::with_shared_nvml(f)
     }
 
     /// Get cached static device info for all devices, initializing if needed
@@ -245,7 +265,9 @@ impl NvidiaGpuReader {
 
                 for i in 0..device_count {
                     if let Ok(device) = nvml.device_by_index(i) {
-                        let name = device.name().unwrap_or_else(|_| "Unknown GPU".to_string());
+                        let name = device
+                            .name()
+                            .unwrap_or_else(|_| UNKNOWN_GPU_NAME.to_string());
                         let uuid = device.uuid().ok();
                         let kind = classify_nvml_device(&name, uuid.as_deref(), raw_brand(&device));
                         let mem_total = device.memory_info().map(|m| m.total).unwrap_or(0);
@@ -279,7 +301,8 @@ impl NvidiaGpuReader {
 
     /// Get GPU processes using cached NVML handle, falling back to nvidia-smi
     fn get_gpu_processes_cached(&self) -> (Vec<ProcessInfo>, HashSet<u32>) {
-        match self.with_nvml(get_gpu_processes_nvml) {
+        match self.with_nvml(|nvml| get_gpu_processes_nvml(nvml, self.get_device_static_info(nvml)))
+        {
             Ok(result) => result,
             Err(e) => {
                 set_nvml_status(e);
@@ -289,7 +312,7 @@ impl NvidiaGpuReader {
     }
 
     /// Get GPU info using NVML with cached static values
-    fn get_gpu_info_nvml(&self, nvml: &Nvml) -> Vec<GpuInfo> {
+    fn get_gpu_info_nvml(&self, nvml: &std::sync::Arc<Nvml>) -> Vec<GpuInfo> {
         let mut gpu_info = Vec::new();
         // `(row index, is SoC GPU)` per GPU row, and the DLA handles to fold
         // into one of them once every row exists (issue #459).
@@ -323,7 +346,10 @@ impl NvidiaGpuReader {
                             reading,
                             dla_node_clock,
                         );
-                        dla_readings.push((reading, device.uuid().ok()));
+                        // The UUID never changes; ask NVML only when the
+                        // static pass could not read it.
+                        let dla_uuid = dla.info.uuid.clone().or_else(|| device.uuid().ok());
+                        dla_readings.push((reading, dla_uuid));
                         continue;
                     }
                     let memory_class = static_device
@@ -368,8 +394,18 @@ impl NvidiaGpuReader {
                     // with a short second sample so one-shot collectors get
                     // activity metrics; later polls reuse the cached handle.
                     // Disabled via ALL_SMI_NVIDIA_DISABLE_GPM=1.
-                    let mut gpm_metrics = self.gpm_state.collect(nvml, &device);
-                    apply_pcie_throughput_fallback(&device, &mut gpm_metrics);
+                    // UUID and name are fixed per device: reuse the static
+                    // copies and ask NVML only when that pass failed.
+                    let uuid = static_device
+                        .and_then(|d| d.info.uuid.clone())
+                        .unwrap_or_else(|| device.uuid().unwrap_or_else(|_| format!("GPU-{i}")));
+                    let gpm_metrics = if self.gpm_state.handle_replaced(&uuid, nvml) {
+                        None
+                    } else {
+                        let mut metrics = self.gpm_state.collect(nvml, &device);
+                        apply_pcie_throughput_fallback(&device, &mut metrics);
+                        metrics
+                    };
                     let throttle_reasons = collect_throttle_reasons(&device);
                     let energy_hw_millijoules = collect_energy_hw_millijoules(&device);
                     let remapped_rows = collect_remapped_rows(&device);
@@ -378,13 +414,23 @@ impl NvidiaGpuReader {
                         collect_utilization_samples(&device, None).map(|(samples, _)| samples);
 
                     ensure_xid_watcher_started();
-                    let uuid = device.uuid().unwrap_or_else(|_| format!("GPU-{i}"));
-                    let xid_event_counts = xid_counts_for(&uuid);
+                    let name = static_device
+                        .map(|d| d.info.name.as_str())
+                        .filter(|name| *name != UNKNOWN_GPU_NAME)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            device
+                                .name()
+                                .unwrap_or_else(|_| UNKNOWN_GPU_NAME.to_string())
+                        });
 
+                    let xid_event_counts = xid_counts_for(&uuid);
                     let info = GpuInfo {
                         uuid,
-                        time: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-                        name: device.name().unwrap_or_else(|_| "Unknown GPU".to_string()),
+                        time: jiff::ZonedDateTime::now()
+                            .strftime("%Y-%m-%d %H:%M:%S")
+                            .to_string(),
+                        name,
                         device_type: "GPU".to_string(),
                         host_id: get_hostname(),
                         hostname: get_hostname(),
@@ -470,7 +516,7 @@ impl GpuReader for NvidiaGpuReader {
     }
 
     fn get_process_info(&self) -> Vec<ProcessInfo> {
-        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
+        use sysinfo::ProcessesToUpdate;
 
         // Get GPU processes and PIDs using cached NVML handle
         let (gpu_processes, gpu_pids) = self.get_gpu_processes_cached();
@@ -480,7 +526,7 @@ impl GpuReader for NvidiaGpuReader {
             system.refresh_processes_specifics(
                 ProcessesToUpdate::All,
                 true,
-                ProcessRefreshKind::everything().with_user(UpdateKind::Always),
+                crate::device::process_list::process_row_refresh_kind(),
             );
             system.refresh_memory();
 
@@ -496,10 +542,15 @@ impl GpuReader for NvidiaGpuReader {
         self.get_gpu_processes_cached()
     }
 
+    fn includes_system_processes(&self) -> bool {
+        true
+    }
+
     fn get_vgpu_info(&self) -> Vec<VgpuHostInfo> {
         // Degrade to an empty vector on any NVML failure. Callers MUST treat
         // an empty response as "not vGPU-capable" and render nothing.
-        self.with_nvml(collect_vgpu_info).unwrap_or_default()
+        self.with_nvml(|nvml| collect_vgpu_info(nvml, &self.vgpu_not_supported))
+            .unwrap_or_default()
     }
 
     fn get_mig_info(&self) -> Vec<MigGpuInfo> {
@@ -507,7 +558,8 @@ impl GpuReader for NvidiaGpuReader {
         // pre-Ampere GPUs, MIG not enabled, missing permissions). Callers
         // MUST treat an empty response as "not MIG-capable" and render
         // nothing.
-        self.with_nvml(collect_mig_info).unwrap_or_default()
+        self.with_nvml(|nvml| collect_mig_info(nvml, &self.mig_not_supported))
+            .unwrap_or_default()
     }
 }
 
@@ -596,21 +648,25 @@ fn parse_meminfo_content(content: &str) -> (u64, u64) {
     (total, total.saturating_sub(available))
 }
 
-// Helper function to set NVML status
-fn set_nvml_status(error: NvmlError) {
-    if let Ok(mut status) = NVML_STATUS.lock() {
+// Helper function to set NVML status. While the shared handle is in
+// back-off this receives the cached error from the last real attempt, so the
+// notification keeps explaining why the nvidia-smi fallback is in use. An
+// "in progress" error (another thread is initialising NVML) says nothing
+// about NVML's health, so it leaves the status as it was.
+fn set_nvml_status(error: SharedNvmlError) {
+    record_nvml_status(&NVML_STATUS, error);
+}
+
+fn record_nvml_status(slot: &Mutex<Option<String>>, error: SharedNvmlError) {
+    if error.is_in_progress() {
+        return;
+    }
+    if let Ok(mut status) = slot.lock() {
         *status = Some(format!("NVML Error: {error}"));
     }
 }
 
-// Get global NVML status
-#[allow(dead_code)]
-pub fn get_nvml_status() -> Option<String> {
-    NVML_STATUS.lock().ok()?.clone()
-}
-
 /// Get a user-friendly message about NVML status
-#[allow(dead_code)]
 pub fn get_nvml_status_message() -> Option<String> {
     // Only return the stored status, don't try to initialize NVML here
     match NVML_STATUS.lock() {
@@ -634,7 +690,13 @@ impl Drop for NvidiaGpuReader {
 }
 
 // Get GPU processes using NVML
-fn get_gpu_processes_nvml(nvml: &Nvml) -> (Vec<ProcessInfo>, HashSet<u32>) {
+//
+// `static_devices` supplies each device's UUID, which never changes, so the
+// poll does not ask NVML for it again.
+fn get_gpu_processes_nvml(
+    nvml: &Nvml,
+    static_devices: &HashMap<u32, NvmlStaticDevice>,
+) -> (Vec<ProcessInfo>, HashSet<u32>) {
     let mut gpu_process_map: HashMap<(u32, String), ProcessInfo> = HashMap::new();
     let mut gpu_pids = HashSet::new();
     // `(pid, device uuid)` rows whose memory NVML could not report (WDDM),
@@ -646,9 +708,14 @@ fn get_gpu_processes_nvml(nvml: &Nvml) -> (Vec<ProcessInfo>, HashSet<u32>) {
     if let Ok(device_count) = nvml.device_count() {
         for device_index in 0..device_count {
             if let Ok(device) = nvml.device_by_index(device_index) {
-                let device_uuid = device
-                    .uuid()
-                    .unwrap_or_else(|_| format!("GPU-{device_index}"));
+                let device_uuid = static_devices
+                    .get(&device_index)
+                    .and_then(|d| d.info.uuid.clone())
+                    .unwrap_or_else(|| {
+                        device
+                            .uuid()
+                            .unwrap_or_else(|_| format!("GPU-{device_index}"))
+                    });
                 #[cfg(target_os = "windows")]
                 pci_identities.push(cached_pci_identity(&device, &device_uuid));
 
@@ -734,7 +801,8 @@ fn cached_pci_identity(
         Ok(_) => true,
         Err(err) => matches!(
             err,
-            NvmlError::NotSupported | NvmlError::FailedToLoadSymbol(_)
+            nvml_wrapper::error::NvmlError::NotSupported
+                | nvml_wrapper::error::NvmlError::FailedToLoadSymbol(_)
         ),
     };
     let complete = name.is_ok() && pci_definitive;
@@ -954,18 +1022,17 @@ fn get_gpu_info_nvidia_smi() -> Vec<GpuInfo> {
     // Before `nvidia-smi` wakes the NPU, as on the NVML path (issue #461).
     #[cfg(target_os = "windows")]
     let dla_node_clock = crate::device::readers::nvidia_dla_clock::read_npu_node_clock();
-    let output = match execute_command_default(
-        "nvidia-smi",
-        &[
-            "--query-gpu=index,uuid,name,utilization.gpu,temperature.gpu,memory.used,memory.total,clocks.gr,power.draw",
-            "--format=csv,noheader,nounits",
-        ],
-    ) {
-        Ok(output) => output.stdout,
-        Err(_) => return Vec::new(),
+    // Backed off after a failed spawn; see `nvidia_smi_fallback`.
+    let Some(output) = run_nvidia_smi_fallback(&[
+        "--query-gpu=index,uuid,name,utilization.gpu,temperature.gpu,memory.used,memory.total,clocks.gr,power.draw",
+        "--format=csv,noheader,nounits",
+    ]) else {
+        return Vec::new();
     };
 
-    let time = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let time = jiff::ZonedDateTime::now()
+        .strftime("%Y-%m-%d %H:%M:%S")
+        .to_string();
     let hostname = get_hostname();
 
     let mut gpu_info = Vec::new();
@@ -1069,15 +1136,12 @@ fn get_gpu_processes_nvidia_smi() -> (Vec<ProcessInfo>, HashSet<u32>) {
     let mut gpu_processes = Vec::new();
     let mut gpu_pids = HashSet::new();
 
-    let output = match execute_command_default(
-        "nvidia-smi",
-        &[
-            "--query-compute-apps=gpu_uuid,pid,used_memory",
-            "--format=csv,noheader,nounits",
-        ],
-    ) {
-        Ok(output) => output.stdout,
-        Err(_) => return (gpu_processes, gpu_pids),
+    // Shares the back-off of the device query above.
+    let Some(output) = run_nvidia_smi_fallback(&[
+        "--query-compute-apps=gpu_uuid,pid,used_memory",
+        "--format=csv,noheader,nounits",
+    ]) else {
+        return (gpu_processes, gpu_pids);
     };
 
     for line in output.lines() {
@@ -1125,6 +1189,23 @@ fn parse_memory_value(value: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_progress_error_leaves_the_nvml_status_alone() {
+        let slot = Mutex::new(None);
+        record_nvml_status(&slot, SharedNvmlError::failed("Driver Not Loaded".into()));
+        let failed = Some("NVML Error: Driver Not Loaded".to_string());
+        assert_eq!(*slot.lock().unwrap(), failed);
+
+        // Another thread is initialising: no verdict, keep the old status.
+        record_nvml_status(&slot, SharedNvmlError::in_progress());
+        assert_eq!(*slot.lock().unwrap(), failed);
+
+        // And it does not invent one either.
+        let empty = Mutex::new(None);
+        record_nvml_status(&empty, SharedNvmlError::in_progress());
+        assert_eq!(*empty.lock().unwrap(), None);
+    }
 
     #[test]
     fn csv_power_draw_is_already_watts() {

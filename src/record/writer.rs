@@ -15,7 +15,7 @@
 //! Rotating, compression-aware writer for `all-smi record`.
 //!
 //! Stateful wrapper that owns the current output segment, counts bytes
-//! written, and when a segment exceeds [`RotatingWriter::max_size`] closes
+//! written, and when a segment exceeds `RotatingWriter::max_size` closes
 //! the encoder cleanly, renames the file to a numbered sibling, and opens
 //! the next segment. Callers treat it as a `Write`.
 //!
@@ -319,19 +319,6 @@ impl RotatingWriter {
 
         self.active = Some(ActiveSegment::open(&self.base, self.codec)?);
         self.active_bytes = 0;
-        Ok(())
-    }
-
-    /// Flush the active segment buffers. Does not close the encoder.
-    /// Called on SIGTERM / SIGINT paths so an operator who killed the
-    /// recorder can still decompress the partial file — zstd/gzip
-    /// streams only become valid once the trailing frame has landed on
-    /// disk.
-    #[allow(dead_code)]
-    pub fn flush(&mut self) -> io::Result<()> {
-        if let Some(active) = self.active.as_mut() {
-            active.flush()?;
-        }
         Ok(())
     }
 

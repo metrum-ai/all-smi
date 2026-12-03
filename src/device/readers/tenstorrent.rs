@@ -17,7 +17,6 @@ use crate::device::process_list::{get_all_processes, merge_gpu_processes};
 use crate::device::readers::common_cache::{DetailBuilder, DeviceStaticInfo};
 use crate::device::types::{GpuInfo, ProcessInfo};
 use crate::utils::{get_hostname, with_global_system};
-use chrono::Local;
 use luwen_api::ChipDetectOptions;
 use luwen_api::chip::{Chip, ChipImpl, Telemetry};
 use luwen_def::Arch;
@@ -25,6 +24,11 @@ use luwen_pci::detect_chips_silent;
 use once_cell::sync::Lazy;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+#[path = "tenstorrent_decode.rs"]
+mod decode;
+use decode::{decode_limit, decode_thermal_limit, determine_memory_and_tdp, format_arc_fw_version};
 
 /// Collection method for Tenstorrent NPU metrics
 #[derive(Debug, Clone, Copy)]
@@ -67,6 +71,37 @@ struct CachedChipInfo {
 // Cache for initialized chips and their static info to avoid re-initialization on every measurement
 static INITIALIZED_CHIPS: Lazy<Mutex<Option<Vec<CachedChipInfo>>>> = Lazy::new(|| Mutex::new(None));
 
+/// Delay before chip detection is attempted again after it failed.
+const DETECT_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+
+/// When a failed detection may run again. `None` means the cached chip list
+/// is final: a successful detection and the Grayskull skip never retry.
+static DETECT_RETRY_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Decide whether chip detection should run on this call.
+///
+/// Detection opens every `/dev/tenstorrent/*` node, so a failure is cached as
+/// an empty list with a retry deadline rather than repeated on every tick.
+/// An empty list without a deadline (no chips, Grayskull skip) and a
+/// populated list are final.
+fn should_detect<T>(cached: Option<&[T]>, retry_at: Option<Instant>, now: Instant) -> bool {
+    match cached {
+        None => true,
+        Some([]) => retry_at.is_some_and(|deadline| now >= deadline),
+        Some(_) => false,
+    }
+}
+
+fn detect_retry_at() -> Option<Instant> {
+    DETECT_RETRY_AT.lock().ok().and_then(|guard| *guard)
+}
+
+fn set_detect_retry_at(value: Option<Instant>) {
+    if let Ok(mut guard) = DETECT_RETRY_AT.lock() {
+        *guard = value;
+    }
+}
+
 pub struct TenstorrentReader {
     _config: TenstorrentConfig,
 }
@@ -84,11 +119,6 @@ impl TenstorrentReader {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn with_config(config: TenstorrentConfig) -> Self {
-        Self { _config: config }
-    }
-
     /// Get or initialize chips with caching
     fn ensure_chips_initialized() {
         let mut chips_guard = match INITIALIZED_CHIPS.lock() {
@@ -99,9 +129,12 @@ impl TenstorrentReader {
             }
         };
 
-        if chips_guard.is_some() {
+        let now = Instant::now();
+        if !should_detect(chips_guard.as_deref(), detect_retry_at(), now) {
             return;
         }
+        // Whatever this attempt concludes replaces the previous deadline.
+        set_detect_retry_at(None);
 
         // luwen 0.8.x has sunset Grayskull and panics (`unimplemented!()` in luwen-kmd)
         // when it opens one. Detection opens every node under /dev/tenstorrent, so a
@@ -133,12 +166,16 @@ impl TenstorrentReader {
             Ok(Ok(chips)) => chips,
             Ok(Err(e)) => {
                 set_tenstorrent_status(format!("Failed to detect Tenstorrent chips: {e}"));
+                *chips_guard = Some(Vec::new());
+                set_detect_retry_at(now.checked_add(DETECT_RETRY_INTERVAL));
                 return;
             }
             Err(_) => {
                 set_tenstorrent_status(
                     "Skipped Tenstorrent detection: a connected device is unsupported by luwen 0.8.x (e.g. Grayskull, which upstream has sunset)".to_string(),
                 );
+                *chips_guard = Some(Vec::new());
+                set_detect_retry_at(now.checked_add(DETECT_RETRY_INTERVAL));
                 return;
             }
         };
@@ -170,19 +207,6 @@ impl TenstorrentReader {
         *chips_guard = Some(cached_chips);
     }
 
-    /// Invalidate cache to force re-detection on next access
-    #[allow(dead_code)]
-    pub fn invalidate_cache() {
-        match INITIALIZED_CHIPS.lock() {
-            Ok(mut chips_guard) => {
-                *chips_guard = None;
-            }
-            _ => {
-                eprintln!("Failed to acquire lock to invalidate Tenstorrent cache");
-            }
-        }
-    }
-
     /// Get NPU processes (currently returns empty - Tenstorrent doesn't provide process info)
     fn get_npu_processes(&self) -> (Vec<ProcessInfo>, HashSet<u32>) {
         (Vec::new(), HashSet::new())
@@ -205,7 +229,9 @@ impl GpuReader for TenstorrentReader {
             None => return Vec::new(),
         };
 
-        let time = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let time = jiff::ZonedDateTime::now()
+            .strftime("%Y-%m-%d %H:%M:%S")
+            .to_string();
         let hostname = get_hostname();
 
         cached_chips
@@ -225,7 +251,7 @@ impl GpuReader for TenstorrentReader {
     }
 
     fn get_process_info(&self) -> Vec<ProcessInfo> {
-        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
+        use sysinfo::ProcessesToUpdate;
 
         // Get NPU processes (currently empty for Tenstorrent)
         let (npu_processes, npu_pids) = self.get_npu_processes();
@@ -235,7 +261,7 @@ impl GpuReader for TenstorrentReader {
             system.refresh_processes_specifics(
                 ProcessesToUpdate::All,
                 true,
-                ProcessRefreshKind::everything().with_user(UpdateKind::Always),
+                crate::device::process_list::process_row_refresh_kind(),
             );
             system.refresh_memory();
 
@@ -249,6 +275,10 @@ impl GpuReader for TenstorrentReader {
 
     fn get_gpu_processes(&self) -> (Vec<ProcessInfo>, HashSet<u32>) {
         self.get_npu_processes()
+    }
+
+    fn includes_system_processes(&self) -> bool {
+        true
     }
 }
 
@@ -299,7 +329,6 @@ fn grayskull_present() -> bool {
 }
 
 /// Get a user-friendly message about Tenstorrent status
-#[allow(dead_code)]
 pub fn get_tenstorrent_status_message() -> Option<String> {
     TENSTORRENT_STATUS.lock().ok()?.clone()
 }
@@ -335,7 +364,10 @@ fn extract_static_info(chip: &Chip) -> Option<(DeviceStaticInfo, TenstorrentStat
     let mut builder = DetailBuilder::new()
         .insert("board_type", board_type)
         .insert("board_id", telem.board_serial_number_hex())
-        .insert("arc_fw_version", telem.arc_fw_version())
+        .insert_optional(
+            "arc_fw_version",
+            format_arc_fw_version(telem.arc0_fw_version),
+        )
         .insert("eth_fw_version", telem.eth_fw_version())
         .insert("fw_date", telem.firmware_date());
 
@@ -399,18 +431,6 @@ fn extract_static_info(chip: &Chip) -> Option<(DeviceStaticInfo, TenstorrentStat
     };
 
     Some((static_info, tenstorrent_info))
-}
-
-fn determine_memory_and_tdp(board_type: &str) -> (u64, f64) {
-    match board_type {
-        s if s.contains("e75") => (2 * 1024 * 1024 * 1024, 75.0), // 2GB, 75W
-        s if s.contains("e150") => (8 * 1024 * 1024 * 1024, 200.0), // 8GB, 200W
-        s if s.contains("e300") => (12 * 1024 * 1024 * 1024, 300.0), // 12GB, 300W
-        s if s.contains("galaxy") => (32 * 1024 * 1024 * 1024, 200.0), // 32GB, 200W
-        s if s.contains("n150") => (48 * 1024 * 1024 * 1024, 160.0), // 48GB, 160W
-        s if s.contains("n300") => (96 * 1024 * 1024 * 1024, 300.0), // 96GB, 300W
-        _ => (8 * 1024 * 1024 * 1024, 200.0),                     // Default: 8GB, 200W
-    }
 }
 
 fn create_gpu_info(
@@ -560,9 +580,21 @@ fn build_device_details(
     detail.insert("heartbeat".to_string(), telem.timer_heartbeat.to_string());
     detail.insert("fan_speed".to_string(), telem.fan_speed.to_string());
     detail.insert("fan_rpm".to_string(), telem.fan_rpm.to_string());
-    detail.insert("tdp_limit".to_string(), telem.tdp.to_string());
-    detail.insert("tdc_limit".to_string(), telem.tdc.to_string());
-    detail.insert("thermal_limit".to_string(), telem.thm_limits.to_string());
+
+    // Limits, decoded out of the registers that also carry the live
+    // reading (see `decode`). A register without a limit writes no key, so
+    // the matching gauge is omitted rather than exported as 0. Like the
+    // readings above, they are registered in `VOLATILE_DETAIL_KEYS` and
+    // ship only as their own `all_smi_tenstorrent_*_limit_*` gauges.
+    if let Some(limit) = decode_limit(telem.tdp, telem.tdp_limit_max) {
+        detail.insert("tdp_limit".to_string(), limit.to_string());
+    }
+    if let Some(limit) = decode_limit(telem.tdc, telem.tdc_limit_max) {
+        detail.insert("tdc_limit".to_string(), limit.to_string());
+    }
+    if let Some(limit) = decode_thermal_limit(telem.thm_limits) {
+        detail.insert("thermal_limit".to_string(), limit.to_string());
+    }
 
     // Boards without the sensor carry no key at all, so the DRAM info
     // metric is omitted rather than exported with a `0` speed.
@@ -582,8 +614,8 @@ fn build_device_details(
 }
 
 fn calculate_power(telem: &Telemetry) -> f64 {
-    // Calculate power from voltage and current
-    // Use telem.power() which internally does voltage * current
+    // luwen's `power()` is the live reading in the low 16 bits of the `tdp`
+    // register, in watts; the upper half is the TDP limit.
     telem.power()
 }
 
@@ -611,3 +643,57 @@ fn estimate_utilization(telem: &Telemetry, tdp_limit: f64) -> f64 {
 #[cfg(all(test, feature = "cli"))]
 #[path = "tenstorrent_telemetry_tests.rs"]
 mod telemetry_tests;
+
+#[cfg(test)]
+mod detect_retry_tests {
+    use super::*;
+
+    #[test]
+    fn detection_runs_when_nothing_is_cached() {
+        let now = Instant::now();
+        assert!(should_detect::<u8>(None, None, now));
+        // A stale deadline cannot suppress the very first detection.
+        assert!(should_detect::<u8>(
+            None,
+            now.checked_add(DETECT_RETRY_INTERVAL),
+            now
+        ));
+    }
+
+    #[test]
+    fn failed_detection_is_not_repeated_inside_the_window() {
+        let failed_at = Instant::now();
+        let retry_at = failed_at.checked_add(DETECT_RETRY_INTERVAL);
+        let empty: &[u8] = &[];
+        assert!(!should_detect(Some(empty), retry_at, failed_at));
+        assert!(!should_detect(
+            Some(empty),
+            retry_at,
+            failed_at + DETECT_RETRY_INTERVAL - Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn failed_detection_is_retried_after_the_window() {
+        let failed_at = Instant::now();
+        let retry_at = failed_at.checked_add(DETECT_RETRY_INTERVAL);
+        let empty: &[u8] = &[];
+        assert!(should_detect(
+            Some(empty),
+            retry_at,
+            failed_at + DETECT_RETRY_INTERVAL
+        ));
+    }
+
+    #[test]
+    fn final_results_never_detect_again() {
+        let now = Instant::now();
+        let far = now + Duration::from_secs(3600);
+        // Detected chips, with or without a leftover deadline.
+        assert!(!should_detect(Some(&[1u8][..]), None, far));
+        assert!(!should_detect(Some(&[1u8][..]), Some(now), far));
+        // "No chips" and the Grayskull skip: empty with no deadline.
+        let empty: &[u8] = &[];
+        assert!(!should_detect(Some(empty), None, far));
+    }
+}

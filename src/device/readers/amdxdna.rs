@@ -23,7 +23,6 @@ use crate::device::GpuReader;
 use crate::device::platform_detection::{ACCEL_SYSFS_CLASS_DIR, is_amdxdna_accel_node};
 use crate::device::types::{GPU_METRIC_UNAVAILABLE, GpuInfo, ProcessInfo};
 use crate::utils::get_hostname;
-use chrono::Local;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -90,7 +89,9 @@ fn read_xdna_devices(accel_class: &Path, hostname: &str) -> Vec<GpuInfo> {
     let Ok(entries) = fs::read_dir(accel_class) else {
         return Vec::new();
     };
-    let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let timestamp = jiff::ZonedDateTime::now()
+        .strftime("%Y-%m-%d %H:%M:%S")
+        .to_string();
     entries
         .flatten()
         .filter(|entry| is_amdxdna_accel_node(&entry.path()))

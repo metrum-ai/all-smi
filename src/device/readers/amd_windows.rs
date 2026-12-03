@@ -26,49 +26,13 @@
 
 use crate::device::GpuReader;
 use crate::device::readers::windows_gpu_perf::{self, ids::AdapterLuid};
+use crate::device::readers::windows_video_controller::VideoControllerCache;
 use crate::device::types::{GPU_METRIC_UNAVAILABLE, GpuInfo, ProcessInfo};
 use crate::utils::get_hostname;
-use chrono::Local;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use wmi::WMIConnection;
-
-// Thread-local WMI connection for reuse within the same thread
-thread_local! {
-    static WMI_CONNECTION: std::cell::RefCell<Option<WMIConnection>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Helper to get or create WMI connection (thread-local cached)
-fn with_wmi_connection<T, F: FnOnce(&WMIConnection) -> T>(f: F) -> Option<T> {
-    WMI_CONNECTION.with(|cell| {
-        let mut conn_ref = cell.borrow_mut();
-        if conn_ref.is_none() {
-            match WMIConnection::new() {
-                Ok(wmi_con) => {
-                    *conn_ref = Some(wmi_con);
-                }
-                Err(e) => {
-                    eprintln!("AMD GPU: Failed to create WMI connection: {e}");
-                }
-            }
-        }
-        conn_ref.as_ref().map(f)
-    })
-}
-
-// WMI structure for video controller information (full version for GPU info)
-#[derive(Deserialize, Debug, Clone)]
-#[serde(rename_all = "PascalCase")]
-struct Win32VideoController {
-    name: Option<String>,
-    adapter_r_a_m: Option<u64>, // AdapterRAM in WMI (bytes)
-    driver_version: Option<String>,
-    video_processor: Option<String>,
-    pnp_device_i_d: Option<String>, // PNPDeviceID
-    status: Option<String>,
-    adapter_d_a_c_type: Option<String>,
-}
 
 // Simple structure for GPU detection (only Name field)
 #[derive(Deserialize, Debug)]
@@ -87,6 +51,8 @@ pub struct AmdWindowsGpuReader {
     /// `get_process_info` that runs first simply reports nothing and the
     /// next poll fills it in.
     adapter_index: Mutex<HashMap<AdapterLuid, (usize, String)>>,
+    /// `Win32_VideoController` rows, re-queried every 300 s at most.
+    controllers: VideoControllerCache,
 }
 
 impl Default for AmdWindowsGpuReader {
@@ -97,151 +63,162 @@ impl Default for AmdWindowsGpuReader {
 
 impl AmdWindowsGpuReader {
     pub fn new() -> Self {
+        Self::with_controllers(VideoControllerCache::default())
+    }
+
+    fn with_controllers(controllers: VideoControllerCache) -> Self {
         Self {
             adapter_index: Mutex::new(HashMap::new()),
+            controllers,
         }
     }
 
-    fn query_amd_gpus(&self) -> Vec<GpuInfo> {
-        // Use thread-local cached WMI connection to avoid repeated COM initialization
-        with_wmi_connection(|wmi_con| {
-            let mut gpu_list = Vec::new();
+    /// AMD cards from the cached controller rows. The rows are static; the
+    /// `GpuInfo` (time stamp included) is rebuilt on every call.
+    fn query_amd_gpus(&self, perf_snapshot: &windows_gpu_perf::Snapshot) -> Vec<GpuInfo> {
+        let controllers = self.controllers.rows();
+        let mut gpu_list = Vec::new();
+        let hostname = get_hostname();
+        let time = jiff::ZonedDateTime::now()
+            .strftime("%Y-%m-%d %H:%M:%S")
+            .to_string();
 
-            let result: Result<Vec<Win32VideoController>, _> = wmi_con
-                .raw_query("SELECT Name, AdapterRAM, DriverVersion, VideoProcessor, PNPDeviceID, Status, AdapterDACType FROM Win32_VideoController");
+        for (idx, controller) in controllers.iter().enumerate() {
+            let name = controller.name.clone().unwrap_or_default();
 
-            if let Ok(controllers) = result {
-            let hostname = get_hostname();
-            let time = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-
-            let perf_snapshot = windows_gpu_perf::snapshot();
-            for (idx, controller) in controllers.iter().enumerate() {
-                let name = controller.name.clone().unwrap_or_default();
-                if windows_gpu_perf::is_npu_controller(&perf_snapshot, &name, controller.pnp_device_i_d.as_deref()) {
-                    continue;
-                }
-
-                // Filter for AMD GPUs only
-                let name_lower = name.to_lowercase();
-                if !name_lower.contains("amd")
-                    && !name_lower.contains("radeon")
-                    && !name_lower.contains("ati")
-                {
-                    continue;
-                }
-
-                // Generate a UUID from PNPDeviceID or index
-                let uuid = controller
-                    .pnp_device_i_d
-                    .clone()
-                    .unwrap_or_else(|| format!("AMD-GPU-{idx}"));
-
-                // Baseline VRAM size. `Win32_VideoController.AdapterRAM`
-                // is a `uint32` in the WMI schema, so anything above 4 GB
-                // arrives saturated or wrapped. This value is only a
-                // fallback: `windows_gpu_perf` overwrites it with DXGI's
-                // 64-bit `DedicatedVideoMemory` whenever DXGI answers,
-                // which is every machine with a working display driver.
-                let total_memory = controller.adapter_r_a_m.unwrap_or(0);
-
-                // Build detail map
-                let mut detail = HashMap::new();
-
-                if let Some(ref driver) = controller.driver_version {
-                    detail.insert("Driver Version".to_string(), driver.clone());
-                }
-                if let Some(ref processor) = controller.video_processor {
-                    detail.insert("Video Processor".to_string(), processor.clone());
-                }
-                if let Some(ref status) = controller.status {
-                    detail.insert("Status".to_string(), status.clone());
-                }
-                if let Some(ref dac_type) = controller.adapter_d_a_c_type {
-                    detail.insert("DAC Type".to_string(), dac_type.clone());
-                }
-
-                // `Metrics Source` advertises which backends produced
-                // this card's numbers; `windows_gpu_perf` appends to it
-                // as DXGI and PDH contribute. The per-field `Source: *`
-                // keys mirror the Intel Windows reader so both vendors
-                // expose provenance the same way.
-                detail.insert("Metrics Source".to_string(), "WMI".to_string());
-                detail.insert(
-                    "Note".to_string(),
-                    "Temperature, power, and fan need the AMD ADL library".to_string(),
-                );
-                detail.insert("Source: Utilization".to_string(), "unavailable".to_string());
-                detail.insert("Source: Temperature".to_string(), "unavailable".to_string());
-                detail.insert("Source: Power".to_string(), "unavailable".to_string());
-                detail.insert("Source: Frequency".to_string(), "unavailable".to_string());
-                detail.insert("Source: Fan".to_string(), "unavailable".to_string());
-                detail.insert(
-                    "Source: Memory".to_string(),
-                    if total_memory > 0 { "WMI" } else { "unavailable" }.to_string(),
-                );
-
-                gpu_list.push(GpuInfo {
-                    uuid,
-                    time: time.clone(),
-                    name,
-                    device_type: "GPU".to_string(),
-                    host_id: hostname.clone(),
-                    hostname: hostname.clone(),
-                    instance: hostname.clone(),
-                    // WMI cannot source utilization or power. These f64
-                    // fields use the unavailable sentinel because zero is a
-                    // legitimate reading; PDH / ADL overwrite it when they
-                    // answer. ANE is not applicable off Apple, while the u32
-                    // temperature and frequency accessors deliberately use
-                    // zero as their unavailable marker.
-                    utilization: GPU_METRIC_UNAVAILABLE,
-                    ane_utilization: 0.0,
-                    dla_utilization: None,
-                    tensorcore_utilization: None,
-                    temperature: 0, // Not available via WMI
-                    used_memory: 0, // Not available via WMI
-                    total_memory,
-                    frequency: 0,         // Not available via WMI
-                    power_consumption: GPU_METRIC_UNAVAILABLE,
-                    gpu_core_count: None,
-                    // AMD-on-Windows surfaces nothing beyond the basic WMI
-                    // query — NVML thermal thresholds / P-states and NVIDIA
-                    // hardware details (NUMA, GSP firmware, NvLink, GPM) do
-                    // not apply.
-                    temperature_threshold_slowdown: None,
-                    temperature_threshold_shutdown: None,
-                    temperature_threshold_max_operating: None,
-                    temperature_threshold_acoustic: None,
-                    performance_state: None,
-                    fan_speed_rpm: None,
-                    numa_node_id: None,
-                    gsp_firmware_mode: None,
-                    gsp_firmware_version: None,
-                    nvlink_remote_devices: Vec::new(),
-                    gpm_metrics: None,
-                    throttle_reasons: None,
-                    energy_hw_millijoules: None,
-                    remapped_rows: None,
-                    nvlink_errors: Vec::new(),
-                    utilization_samples: None,
-                    xid_event_counts: HashMap::new(),
-                    detail,
-                });
-            }
+            if windows_gpu_perf::is_npu_controller(
+                perf_snapshot,
+                &name,
+                controller.pnp_device_i_d.as_deref(),
+            ) {
+                continue;
             }
 
-            gpu_list
-        })
-        .unwrap_or_default()
+            // Filter for AMD GPUs only
+            let name_lower = name.to_lowercase();
+            if !name_lower.contains("amd")
+                && !name_lower.contains("radeon")
+                && !name_lower.contains("ati")
+            {
+                continue;
+            }
+
+            // Generate a UUID from PNPDeviceID or index
+            let uuid = controller
+                .pnp_device_i_d
+                .clone()
+                .unwrap_or_else(|| format!("AMD-GPU-{idx}"));
+
+            // Baseline VRAM size. `Win32_VideoController.AdapterRAM`
+            // is a `uint32` in the WMI schema, so anything above 4 GB
+            // arrives saturated or wrapped. This value is only a
+            // fallback: `windows_gpu_perf` overwrites it with DXGI's
+            // 64-bit `DedicatedVideoMemory` whenever DXGI answers,
+            // which is every machine with a working display driver.
+            let total_memory = controller.adapter_r_a_m.unwrap_or(0);
+
+            // Build detail map
+            let mut detail = HashMap::new();
+
+            if let Some(ref driver) = controller.driver_version {
+                detail.insert("Driver Version".to_string(), driver.clone());
+            }
+            if let Some(ref processor) = controller.video_processor {
+                detail.insert("Video Processor".to_string(), processor.clone());
+            }
+            if let Some(ref status) = controller.status {
+                detail.insert("Status".to_string(), status.clone());
+            }
+            if let Some(ref dac_type) = controller.adapter_d_a_c_type {
+                detail.insert("DAC Type".to_string(), dac_type.clone());
+            }
+
+            // `Metrics Source` advertises which backends produced
+            // this card's numbers; `windows_gpu_perf` appends to it
+            // as DXGI and PDH contribute. The per-field `Source: *`
+            // keys mirror the Intel Windows reader so both vendors
+            // expose provenance the same way.
+            detail.insert("Metrics Source".to_string(), "WMI".to_string());
+            detail.insert(
+                "Note".to_string(),
+                "Temperature, power, and fan need the AMD ADL library".to_string(),
+            );
+            detail.insert("Source: Utilization".to_string(), "unavailable".to_string());
+            detail.insert("Source: Temperature".to_string(), "unavailable".to_string());
+            detail.insert("Source: Power".to_string(), "unavailable".to_string());
+            detail.insert("Source: Frequency".to_string(), "unavailable".to_string());
+            detail.insert("Source: Fan".to_string(), "unavailable".to_string());
+            detail.insert(
+                "Source: Memory".to_string(),
+                if total_memory > 0 {
+                    "WMI"
+                } else {
+                    "unavailable"
+                }
+                .to_string(),
+            );
+
+            gpu_list.push(GpuInfo {
+                uuid,
+                time: time.clone(),
+                name,
+                device_type: "GPU".to_string(),
+                host_id: hostname.clone(),
+                hostname: hostname.clone(),
+                instance: hostname.clone(),
+                // WMI cannot source utilization or power. These f64
+                // fields use the unavailable sentinel because zero is a
+                // legitimate reading; PDH / ADL overwrite it when they
+                // answer. ANE is not applicable off Apple, while the u32
+                // temperature and frequency accessors deliberately use
+                // zero as their unavailable marker.
+                utilization: GPU_METRIC_UNAVAILABLE,
+                ane_utilization: 0.0,
+                dla_utilization: None,
+                tensorcore_utilization: None,
+                temperature: 0, // Not available via WMI
+                used_memory: 0, // Not available via WMI
+                total_memory,
+                frequency: 0, // Not available via WMI
+                power_consumption: GPU_METRIC_UNAVAILABLE,
+                gpu_core_count: None,
+                // AMD-on-Windows surfaces nothing beyond the basic WMI
+                // query — NVML thermal thresholds / P-states and NVIDIA
+                // hardware details (NUMA, GSP firmware, NvLink, GPM) do
+                // not apply.
+                temperature_threshold_slowdown: None,
+                temperature_threshold_shutdown: None,
+                temperature_threshold_max_operating: None,
+                temperature_threshold_acoustic: None,
+                performance_state: None,
+                fan_speed_rpm: None,
+                numa_node_id: None,
+                gsp_firmware_mode: None,
+                gsp_firmware_version: None,
+                nvlink_remote_devices: Vec::new(),
+                gpm_metrics: None,
+                throttle_reasons: None,
+                energy_hw_millijoules: None,
+                remapped_rows: None,
+                nvlink_errors: Vec::new(),
+                utilization_samples: None,
+                xid_event_counts: HashMap::new(),
+                detail,
+            });
+        }
+
+        gpu_list
     }
 
     /// Layer the vendor-neutral DXGI and PDH metrics onto the WMI
     /// baseline, and record the LUID mapping `get_process_info` needs.
-    fn augment_with_windows_perf(&self, gpus: &mut [GpuInfo]) {
-        let adapter_index = windows_gpu_perf::augment_gpus(gpus);
+    fn gpus_with_windows_perf(&self, snapshot: &windows_gpu_perf::Snapshot) -> Vec<GpuInfo> {
+        let mut gpus = self.query_amd_gpus(snapshot);
+        let adapter_index = windows_gpu_perf::pair_and_apply(&mut gpus, snapshot);
         if let Ok(mut guard) = self.adapter_index.lock() {
             *guard = adapter_index;
         }
+        gpus
     }
 }
 
@@ -249,8 +226,7 @@ impl GpuReader for AmdWindowsGpuReader {
     fn get_gpu_info(&self) -> Vec<GpuInfo> {
         // Query fresh data each time (timestamp updates)
         // But we could cache the static parts if needed
-        let mut gpus = self.query_amd_gpus();
-        self.augment_with_windows_perf(&mut gpus);
+        let mut gpus = self.gpus_with_windows_perf(&windows_gpu_perf::snapshot());
         // ADL last: it reads the hardware's own telemetry rather than
         // the OS's accounting of it, so where both produce a figure the
         // vendor number wins. It is also the only source for
@@ -269,9 +245,27 @@ impl GpuReader for AmdWindowsGpuReader {
             return Vec::new();
         };
         windows_gpu_perf::process_rows_with(&adapter_index, || {
-            let mut gpus = self.query_amd_gpus();
-            windows_gpu_perf::augment_gpus(&mut gpus)
+            let snapshot = windows_gpu_perf::snapshot();
+            let mut gpus = self.query_amd_gpus(&snapshot);
+            windows_gpu_perf::pair_and_apply(&mut gpus, &snapshot)
         })
+    }
+
+    /// Bare GPU rows for the TUI, which merges them into its own process
+    /// pass; no sysinfo refresh per tick (issue #504).
+    fn get_gpu_processes(&self) -> (Vec<ProcessInfo>, std::collections::HashSet<u32>) {
+        let Ok(adapter_index) = self.adapter_index.lock() else {
+            return Default::default();
+        };
+        windows_gpu_perf::gpu_processes_with(&adapter_index, || {
+            let snapshot = windows_gpu_perf::snapshot();
+            let mut gpus = self.query_amd_gpus(&snapshot);
+            windows_gpu_perf::pair_and_apply(&mut gpus, &snapshot)
+        })
+    }
+
+    fn includes_system_processes(&self) -> bool {
+        true
     }
 }
 
@@ -310,4 +304,77 @@ pub fn has_amd_gpu_windows() -> bool {
     }
 
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::readers::windows_video_controller::tests::{controller, counting_cache};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn cached_inventory_filters_npus_and_applies_each_performance_sample() {
+        use crate::device::readers::windows_npu_dxcore::NpuAdapter;
+        use windows_gpu_perf::{AdapterMetrics, NpuMetrics, Snapshot, ids::AdapterIdentity};
+
+        let (cache, calls) = counting_cache(Some(vec![
+            controller("AMD Radeon", r"PCI\VEN_1002&DEV_744C"),
+            controller("AMD NPU", r"PCI\VEN_1022&DEV_1502"),
+        ]));
+        let reader = AmdWindowsGpuReader::with_controllers(cache);
+        let mut snapshot = Snapshot {
+            adapters: vec![AdapterMetrics {
+                identity: AdapterIdentity {
+                    luid: AdapterLuid::new(0, 1),
+                    vendor_id: 0x1002,
+                    device_id: 0x744c,
+                    description: "AMD Radeon".into(),
+                },
+                total_memory: None,
+                memory_is_shared: false,
+                used_memory: None,
+                utilization: None,
+                process_budget: None,
+                process_current_usage: None,
+            }],
+            npus: vec![NpuMetrics {
+                adapter: NpuAdapter {
+                    luid: AdapterLuid::new(0, 2),
+                    name: "AMD NPU".into(),
+                    vendor: 0x1022,
+                    device: 0x1502,
+                    driver_version: 0,
+                    dedicated_memory: 0,
+                    shared_memory: 0,
+                },
+                utilization: None,
+                used_memory: None,
+                processes: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        for utilization in [0.0, 73.0] {
+            snapshot.adapters[0].utilization = Some(utilization);
+            let gpus = reader.gpus_with_windows_perf(&snapshot);
+            assert_eq!(gpus.len(), 1);
+            assert_eq!(gpus[0].name, "AMD Radeon");
+            assert_eq!(gpus[0].utilization_reading(), Some(utilization));
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn controller_inventory_is_queried_once_across_ten_calls() {
+        let (cache, calls) = counting_cache(Some(vec![
+            controller("AMD Radeon RX 7900 XTX", "PCI\\VEN_1002&DEV_744C"),
+            controller("Intel(R) UHD Graphics 770", "PCI\\VEN_8086&DEV_4680"),
+        ]));
+        let reader = AmdWindowsGpuReader::with_controllers(cache);
+        for _ in 0..10 {
+            let gpus = reader.query_amd_gpus(&Default::default());
+            assert_eq!(gpus.len(), 1);
+            assert_eq!(gpus[0].name, "AMD Radeon RX 7900 XTX");
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
 }

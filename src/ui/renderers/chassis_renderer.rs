@@ -24,23 +24,6 @@ use crate::ui::widgets::draw_bar;
 
 use super::gpu_renderer::format_hostname_with_scroll;
 
-/// Chassis renderer struct
-#[allow(dead_code)]
-pub struct ChassisRenderer;
-
-impl Default for ChassisRenderer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[allow(dead_code)]
-impl ChassisRenderer {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
 /// Render the "Energy session" row below the chassis header (issue #191).
 ///
 /// Emits nothing when no energy has accumulated yet — the renderer is
@@ -51,7 +34,10 @@ impl ChassisRenderer {
 /// `price_per_kwh` comes from the runtime [`EnergyConfig`].  When
 /// `cost_visible()` is false the renderer drops the `|  $cost` half
 /// of the line.
-#[allow(dead_code)] // Public hostname-keyed API retained for downstream callers.
+///
+/// Hostname-keyed form of [`print_chassis_energy_row_for_host`], used by
+/// the tests.
+#[cfg(test)]
 pub fn print_chassis_energy_row<W: Write>(
     stdout: &mut W,
     info: &ChassisInfo,
@@ -63,9 +49,8 @@ pub fn print_chassis_energy_row<W: Write>(
 
 /// Render the energy row for an explicitly selected accounting host.
 ///
-/// Remote collection keys chassis energy by its configured endpoint, while
-/// the public [`print_chassis_energy_row`] keeps its established hostname
-/// behavior for local/API callers.
+/// Remote collection keys chassis energy by its configured endpoint rather
+/// than by the chassis hostname.
 pub(crate) fn print_chassis_energy_row_for_host<W: Write>(
     stdout: &mut W,
     integrator: &PowerIntegrator,
@@ -275,12 +260,6 @@ mod tests {
     use crate::device::ChassisInfo;
     use crate::metrics::energy::{EnergyKey, PowerIntegrator};
     use std::time::{Duration, Instant};
-
-    #[test]
-    fn test_chassis_renderer_new() {
-        let renderer = ChassisRenderer::new();
-        let _ = renderer;
-    }
 
     #[test]
     fn test_print_chassis_info_basic() {
