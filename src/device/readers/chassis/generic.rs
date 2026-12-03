@@ -21,12 +21,12 @@
 
 use crate::device::{ChassisInfo, ChassisReader};
 use crate::utils::get_hostname;
-use chrono::Local;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 /// Generic chassis reader that collects DMI info, thermal zones, and GPU power
-#[allow(dead_code)]
+// macOS uses the native chassis readers instead.
+#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
 pub struct GenericChassisReader {
     hostname: String,
     /// Cached total GPU power (updated externally)
@@ -41,7 +41,7 @@ impl Default for GenericChassisReader {
     }
 }
 
-#[allow(dead_code)]
+#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
 impl GenericChassisReader {
     pub fn new() -> Self {
         #[allow(unused_mut)]
@@ -58,6 +58,7 @@ impl GenericChassisReader {
     /// Update the cached GPU power fallback value.
     /// Callers must pass only device-scoped GPU power; whole-APU socket power
     /// must not be used as chassis power.
+    #[cfg(test)]
     pub fn update_gpu_power(&self, total_gpu_power_watts: f64) {
         if let Ok(mut power) = self.cached_gpu_power.write() {
             *power = Some(total_gpu_power_watts);
@@ -194,7 +195,9 @@ impl ChassisReader for GenericChassisReader {
             fan_speeds: Vec::new(),
             psu_status: Vec::new(),
             detail,
-            time: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            time: jiff::ZonedDateTime::now()
+                .strftime("%Y-%m-%d %H:%M:%S")
+                .to_string(),
         })
     }
 }

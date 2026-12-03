@@ -1,3 +1,49 @@
+all-smi (0.30.0-0) jammy; urgency=medium
+
+  * Reported Furiosa card utilization as the PE average on both collection paths (#536, #537).
+  * Added per-PE Furiosa utilization as detail keys, a Prometheus gauge and a TUI row (#536, #537).
+  * Removed Furiosa vendor series that were never emitted (#536, #537).
+  * Fixed Furiosa RNGD memory on furiosa-smi 2026.x flat memory sizes (#534, #535).
+  * Decoded Tenstorrent TDP, TDC and thermal limits and the ARC firmware version (#539, #540).
+  * Kept Tenstorrent limit registers off the all_smi_gpu_info labels (#539, #540).
+  * Reported Tenstorrent Wormhole memory and TDP per ASIC (#539, #540).
+  * Made every all-smi-mock-server platform serve what the real exporter serves (#538).
+  * Clamped the recorder interval to at least 100 ms (#531).
+  * Built the all-smi binary on the library crate and feature-gated CLI-only dependencies (#519, #529).
+  * Removed unused library scaffolding, the TPU PJRT backend and dead code (#521, #526, #527, #528).
+  * Made the library-only build's tests compile and run them in CI (#533).
+
+ -- Jeongkyu Shin <inureyes@gmail.com>  Wed, 02 Dec 2026 00:00:00 +0900
+
+all-smi (0.29.1-0) jammy; urgency=medium
+
+  * Stopped building and publishing the Intel macOS archive (#518).
+  * Moved GitHub Actions to their Node 24 majors (#516).
+
+ -- Jeongkyu Shin <inureyes@gmail.com>  Tue, 24 Nov 2026 00:00:00 +0900
+
+all-smi (0.29.0-0) jammy; urgency=medium
+
+  * Added N-tier CPU topology on Linux and Windows ARM with cpu_tier metrics (#474).
+  * Added the ALL_SMI_CPU_TEMP_SENSOR override and board/ARM CPU temperature sensors (#496, #498).
+  * Added the amd.gpu_metrics.revision doctor check (#481).
+  * Added VRAM used/total to the local GPU row (#469).
+  * Fixed AMD MI300X process list, utilization and temperature (#469).
+  * Fixed ROCm 7.x version detection in doctor (#469).
+  * Fixed base M5 core tiers from perflevel names (#472).
+  * Fixed Linux CPU temperature sensor selection by driver name (#493).
+  * Shared one NVML handle per process with init back-off (#490).
+  * Fixed duplicate HELP/TYPE lines in /metrics and replay timing (#510).
+  * Fixed duplicate and per-thread process rows across GPU readers (#508, #511).
+  * Fixed remote hostfile reload and record --hostfile bugs (#509).
+  * Fixed the hl-smi monitor thread leak and Furiosa devices hidden after a failed first query (#507, #513).
+  * Cut per-tick collection work in the TUI, API, remote mode and readers (#506-#510, #513).
+  * Moved the NVIDIA driver from Recommends to Suggests (#476, #480).
+  * Raised the minimum Rust version to 1.97 (#468).
+  * Updated sysinfo to 0.40.4 and russh to 0.65.2 (#470, #494).
+
+ -- Jeongkyu Shin <inureyes@gmail.com>  Mon, 23 Nov 2026 00:00:00 +0900
+
 all-smi (0.28.1-0) jammy; urgency=medium
 
   * Added Rebellions REBEL100 (RBLN-CR13) support (#466).

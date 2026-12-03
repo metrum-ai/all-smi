@@ -12,15 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `platform.*` checks — OS, kernel, architecture, CPU, memory, uptime,
-//! runtime target triple.
+//! `platform.*` checks: OS, kernel, architecture, CPU, CPU temperature
+//! sensor, memory, uptime, runtime target triple.
 
 use std::time::Duration;
 
 use crate::doctor::exec::try_exec;
-use crate::doctor::types::{Check, CheckCtx, CheckResult, Severity};
+use crate::doctor::types::{Check, CheckCtx, CheckResult};
 
-static CHECKS: &[&Check] = &[&OS, &RUNTIME, &CPU, &MEMORY, &UPTIME, &HARDWARE];
+use super::cpu_temp::CPU_TEMP;
+
+static CHECKS: &[&Check] = &[&OS, &RUNTIME, &CPU, &CPU_TEMP, &MEMORY, &UPTIME, &HARDWARE];
 
 pub fn checks() -> &'static [&'static Check] {
     CHECKS
@@ -29,42 +31,36 @@ pub fn checks() -> &'static [&'static Check] {
 static OS: Check = Check {
     id: "platform.os",
     title: "Operating system",
-    severity_on_fail: Severity::Warn,
     run: check_os,
 };
 
 static RUNTIME: Check = Check {
     id: "platform.runtime",
     title: "Build target / runtime",
-    severity_on_fail: Severity::Info,
     run: check_runtime,
 };
 
 static CPU: Check = Check {
     id: "platform.cpu",
     title: "CPU summary",
-    severity_on_fail: Severity::Warn,
     run: check_cpu,
 };
 
 static MEMORY: Check = Check {
     id: "platform.memory",
     title: "System memory",
-    severity_on_fail: Severity::Warn,
     run: check_memory,
 };
 
 static UPTIME: Check = Check {
     id: "platform.uptime",
     title: "System uptime",
-    severity_on_fail: Severity::Info,
     run: check_uptime,
 };
 
 static HARDWARE: Check = Check {
     id: "platform.hardware",
     title: "Detected accelerator inventory",
-    severity_on_fail: Severity::Info,
     run: check_hardware,
 };
 

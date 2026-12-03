@@ -30,7 +30,7 @@ use crate::app_state::UsersTabState;
 use crate::network::metrics_parser::ParsedProcessRow;
 use crate::ui::aggregation::user::{
     UNATTRIBUTED_DISPLAY, UNATTRIBUTED_USER, UserAggregate, UserAggregationResult, UserSortKey,
-    format_longest, sort_users,
+    format_longest,
 };
 use crate::ui::renderers::utils::truncate_str;
 use crate::ui::text::print_colored_text;
@@ -56,19 +56,22 @@ const DRILL_PIDS: usize = 6;
 
 /// Result of [`render_users_tab`].
 ///
-/// `visible_rows` tells the event handler how many row cursors Up/Down
-/// can traverse so selection stays in bounds.  Currently consumed via
-/// `AppState::users_aggregation()` directly rather than threaded back
-/// through the render result; kept on the struct for future callers
-/// that need per-frame bounds without re-running the aggregation.
+/// `visible_rows` is the number of rows the frame drew. The event handler
+/// reads its bounds from `AppState::users_aggregation()` directly, so only
+/// the tests read it here.
 pub struct UsersRenderResult {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub visible_rows: usize,
 }
 
 /// Render the top-level Users table (or the drill-down view when the
 /// operator has hit `Enter`).  Returns the number of rows currently
 /// visible so callers can bound keyboard navigation.
+///
+/// `visible_order` holds indices into `aggregation.users` in display
+/// order (filter and sort already applied, see
+/// `AppState::users_visible_order`), so no row is cloned or re-sorted
+/// per frame.
 ///
 /// `remote_process_info` is only consulted when the operator has
 /// drilled past the per-host table into the per-process view
@@ -79,6 +82,7 @@ pub struct UsersRenderResult {
 pub fn render_users_tab<W: Write>(
     stdout: &mut W,
     aggregation: &UserAggregationResult,
+    visible_order: &[usize],
     tab_state: &UsersTabState,
     remote_process_info: &[ParsedProcessRow],
     cols: u16,
@@ -109,22 +113,17 @@ pub fn render_users_tab<W: Write>(
     }
 
     // ------------------------------------------------------------------
-    // Filter + sort the view.  This is only a vector copy — the pure
-    // aggregation in `AppState::users_aggregation` is already cached by
-    // collector_data_version.
+    // Rows in display order, borrowed from the memoised aggregation.
     // ------------------------------------------------------------------
-    let mut rows: Vec<UserAggregate> = aggregation
-        .users
+    let rows: Vec<&UserAggregate> = visible_order
         .iter()
-        .filter(|u| !(tab_state.filter_sys && u.is_system))
-        .cloned()
+        .filter_map(|&i| aggregation.users.get(i))
         .collect();
-    sort_users(&mut rows, tab_state.sort);
 
     // ------------------------------------------------------------------
     // Banners
     // ------------------------------------------------------------------
-    render_banner(stdout, aggregation, tab_state, &rows, cols as usize);
+    render_banner(stdout, aggregation, tab_state, rows.len(), cols as usize);
 
     // ------------------------------------------------------------------
     // Header
@@ -149,7 +148,10 @@ pub fn render_users_tab<W: Write>(
         render_empty_message(stdout, aggregation, cols as usize);
         // Even in the empty-state case, footer is still useful.
         render_footer(stdout, 0, 0, tab_state, cols as usize);
-        return UsersRenderResult { visible_rows: 0 };
+        return UsersRenderResult {
+            #[cfg(test)]
+            visible_rows: 0,
+        };
     }
 
     let visible_rows = rows.len().min(body_budget);
@@ -161,7 +163,10 @@ pub fn render_users_tab<W: Write>(
 
     render_footer(stdout, rows.len(), visible_rows, tab_state, cols as usize);
 
-    UsersRenderResult { visible_rows }
+    UsersRenderResult {
+        #[cfg(test)]
+        visible_rows,
+    }
 }
 
 /// Compute the exact height of the header area above the body so the
@@ -196,12 +201,11 @@ fn render_banner<W: Write>(
     stdout: &mut W,
     aggregation: &UserAggregationResult,
     tab_state: &UsersTabState,
-    rows: &[UserAggregate],
+    total_users: usize,
     cols: usize,
 ) {
     // Summary line: totals.
     let total_vram = aggregation.users.iter().map(|u| u.vram_bytes).sum::<u64>();
-    let total_users = rows.len();
     let total_nodes = aggregation.total_hosts;
     let mut summary = format!(
         " Users: {total_users}  |  Reporting nodes: {}/{total_nodes}  |  Total VRAM: {}",
@@ -533,7 +537,10 @@ fn render_drill_down<W: Write>(
         queue!(stdout, Print("\r\n")).unwrap();
     }
 
-    UsersRenderResult { visible_rows }
+    UsersRenderResult {
+        #[cfg(test)]
+        visible_rows,
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -680,7 +687,10 @@ fn render_drill_processes<W: Write>(
         let msg = "  (no process rows for this user on this host)";
         print_colored_text(stdout, msg, Color::DarkGrey, None, None);
         queue!(stdout, Print("\r\n")).unwrap();
-        return UsersRenderResult { visible_rows: 0 };
+        return UsersRenderResult {
+            #[cfg(test)]
+            visible_rows: 0,
+        };
     }
 
     for row in rows.iter().take(visible_rows) {
@@ -713,7 +723,10 @@ fn render_drill_processes<W: Write>(
 
     let _ = tab_state; // reserved for future per-row selection
 
-    UsersRenderResult { visible_rows }
+    UsersRenderResult {
+        #[cfg(test)]
+        visible_rows,
+    }
 }
 
 /// Collapse an ordered set of GPU indices into a run-length string

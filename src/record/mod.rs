@@ -18,7 +18,7 @@
 //! the same serializer as the `snapshot` subcommand, plus an optional
 //! header frame and sparse index frames every 1000 data frames.
 //!
-//! The replay side ([`replay::Replayer`]) streams those frames back so the
+//! The replay side ([`Replayer`](crate::record::replay::Replayer)) streams those frames back so the
 //! `view` TUI can reconstruct the exact `RenderSnapshot` the operator
 //! would have seen live. Compression (`.zst`, `.gz`) is auto-detected from
 //! the file extension.
@@ -40,8 +40,8 @@ use crate::cli::{RecordArgs, RecordCompression, RecordSource, SnapshotIncludes};
 use crate::common::config_file::RecordSettings;
 use crate::snapshot::serializers::write_frame_json;
 use crate::snapshot::{
-    DefaultSnapshotCollector, SNAPSHOT_SCHEMA_VERSION, Snapshot, SnapshotCollector, SnapshotError,
-    SnapshotOptions, collect_once,
+    DefaultSnapshotCollector, SNAPSHOT_SCHEMA_VERSION, SectionGate, Snapshot, SnapshotCollector,
+    SnapshotError, SnapshotOptions, collect_once_gated,
 };
 
 use writer::{Codec, RotatingWriter};
@@ -78,9 +78,8 @@ impl RecorderOptions {
     /// Convert parsed CLI args into orchestrator options. All human-facing
     /// errors are raised here so the `record` subcommand fails fast before
     /// opening any files. Thin wrapper over
-    /// [`Self::from_args_with_settings`] with no config layer — kept
-    /// for library consumers and tests.
-    #[allow(dead_code)]
+    /// [`Self::from_args_with_settings`] with no config layer, for tests.
+    #[cfg(test)]
     pub fn from_args(args: &RecordArgs) -> Result<Self> {
         Self::from_args_with_settings(args, None)
     }
@@ -201,9 +200,24 @@ impl RecorderOptions {
     }
 }
 
+/// Shortest interval the recorder ticks at. The CLI path already clamps
+/// `--interval` to whole seconds of at least one, but [`RecorderOptions`]
+/// has public fields, and a directly constructed zero interval would keep
+/// every tick target at `start` and spin the loop (issue #530).
+const MIN_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The interval the recorder actually uses: `interval`, raised to
+/// [`MIN_INTERVAL`] when shorter.
+fn effective_interval(interval: Duration) -> Duration {
+    interval.max(MIN_INTERVAL)
+}
+
 /// Entry point for the `record` subcommand.
-pub async fn run(opts: RecorderOptions) -> Result<()> {
-    let stop = Arc::new(AtomicBool::new(false));
+pub async fn run(mut opts: RecorderOptions) -> Result<()> {
+    // Normalize before anything reads it, so the header's `interval_ms`
+    // reports the cadence the loop really runs at.
+    opts.interval = effective_interval(opts.interval);
+    let stop = Arc::new(StopSignal::default());
     install_signal_handlers(stop.clone());
 
     match opts.source {
@@ -212,7 +226,7 @@ pub async fn run(opts: RecorderOptions) -> Result<()> {
     }
 }
 
-async fn run_local(opts: RecorderOptions, stop: Arc<AtomicBool>) -> Result<()> {
+async fn run_local(opts: RecorderOptions, stop: Arc<StopSignal>) -> Result<()> {
     let collector = Arc::new(DefaultSnapshotCollector::new());
     let hosts = vec![collector.hostname()];
 
@@ -221,32 +235,51 @@ async fn run_local(opts: RecorderOptions, stop: Arc<AtomicBool>) -> Result<()> {
             .with_context(|| format!("failed to open recording file {}", opts.output.display()))?;
 
     write_header(&mut writer, &opts, &hosts)?;
+    // One gate for the whole run: a reader that hangs keeps one blocking
+    // thread, and later ticks record the section as `busy` instead of
+    // spawning another call into it every interval (issue #503).
+    let gate = SectionGate::new();
     record_loop(&mut writer, &opts, stop, move |includes, timeout| {
-        // Clone both into the async move so the returned future is
-        // `'static` and not tied to the short-lived `&SnapshotIncludes`
-        // reference the closure is invoked with.
+        // Clone into the async move so the returned future is `'static`
+        // and not tied to the short-lived `&SnapshotIncludes` reference
+        // the closure is invoked with.
         let c = collector.clone();
         let inc = *includes;
-        async move { collect_once(c, &inc, timeout).await }
+        let gate = gate.clone();
+        async move { collect_once_gated(c, &inc, timeout, &gate).await }
     })
     .await?;
     writer.finish().context("failed to finalize recording")?;
     Ok(())
 }
 
-async fn run_remote(opts: RecorderOptions, stop: Arc<AtomicBool>) -> Result<()> {
+async fn run_remote(opts: RecorderOptions, stop: Arc<StopSignal>) -> Result<()> {
     use crate::view::data_collection::{
         CollectionConfig, DataCollectionStrategy, RemoteCollectorBuilder,
     };
 
-    let mut builder = RemoteCollectorBuilder::new().with_hosts(opts.hosts.clone());
-    if let Some(file) = opts.hostfile.as_deref() {
-        builder = builder
-            .load_hosts_from_file(file)
-            .with_context(|| format!("failed to load hostfile {file}"))?;
+    // `--hosts` merged with the hostfile's hosts, resolved once: the
+    // recorder does not reload the hostfile.
+    let resolved = crate::view::data_collection::hostfile::resolve_hosts(
+        &opts.hosts,
+        opts.hostfile.as_deref(),
+    )
+    .with_context(|| {
+        format!(
+            "failed to load hostfile {}",
+            opts.hostfile.as_deref().unwrap_or_default()
+        )
+    })?;
+    for warning in &resolved.warnings {
+        eprintln!("Warning: {warning}");
     }
-    let configured_hosts = builder.hosts().to_vec();
-    let collector = builder.build();
+    let configured_hosts = resolved.hosts;
+    if configured_hosts.is_empty() {
+        bail!("--source=remote found no valid hosts in --hosts or --hostfile");
+    }
+    let collector = RemoteCollectorBuilder::new()
+        .with_hosts(configured_hosts.clone())
+        .build();
 
     let mut writer =
         RotatingWriter::new(&opts.output, opts.codec, opts.max_size, opts.max_files)
@@ -260,7 +293,7 @@ async fn run_remote(opts: RecorderOptions, stop: Arc<AtomicBool>) -> Result<()> 
     let start = Instant::now();
     let mut frame_seq: u64 = 0;
     let mut tick_index: u64 = 0;
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.is_stopped() {
         if let Some(limit) = opts.duration
             && start.elapsed() >= limit
         {
@@ -316,7 +349,7 @@ async fn run_remote(opts: RecorderOptions, stop: Arc<AtomicBool>) -> Result<()> 
 async fn record_loop<F, Fut>(
     writer: &mut RotatingWriter,
     opts: &RecorderOptions,
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopSignal>,
     mut collect: F,
 ) -> Result<()>
 where
@@ -332,7 +365,7 @@ where
     // safely; the timeout is per-reader, not per-cycle.
     let reader_timeout = Duration::from_millis(5_000);
 
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.is_stopped() {
         if let Some(limit) = opts.duration
             && start.elapsed() >= limit
         {
@@ -378,36 +411,61 @@ fn tick_timing_at(
     let lag = actual.saturating_duration_since(target);
     let interval_nanos = interval.as_nanos().max(1);
     TickTiming {
-        timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        timestamp: format!("{:.3}", jiff::Timestamp::now()),
         lag_ms: lag.as_millis().min(u128::from(u64::MAX)) as u64,
         missed_intervals: (lag.as_nanos() / interval_nanos).min(u128::from(u64::MAX)) as u64,
     }
 }
 
-/// Sleep until the next fixed-rate tick boundary or break early on SIGTERM.
+/// Stop request shared between the signal handlers and the record loop.
+///
+/// The flag is what the loop checks between frames. The [`Notify`] wakes
+/// the loop out of its inter-frame sleep at once, so the recorder needs no
+/// periodic wakeups to notice a signal (it used to poll the flag every
+/// 100 ms, issue #503).
+///
+/// [`Notify`]: tokio::sync::Notify
+#[derive(Default)]
+struct StopSignal {
+    stopped: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl StopSignal {
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
+    /// Request a stop. `notify_one` stores a permit when the loop is not
+    /// sleeping at this moment (it is collecting or writing), so the next
+    /// sleep returns immediately instead of missing the wakeup.
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        self.notify.notify_one();
+    }
+}
+
+/// Sleep until the next tick boundary (fixed-interval recording) or
+/// return early if SIGINT / SIGTERM landed.
 async fn sleep_until_next(
     opts: &RecorderOptions,
-    start: Instant,
-    tick_index: u64,
-    stop: &Arc<AtomicBool>,
+    start: std::time::Instant,
+    seq: u64,
+    stop: &Arc<StopSignal>,
 ) {
-    let target = start
-        + opts
-            .interval
-            .saturating_mul(tick_index.min(u64::from(u32::MAX)) as u32);
-    let now = std::time::Instant::now();
-    if target > now {
-        let remaining = target.duration_since(now);
-        // Wake early on stop so SIGTERM responsiveness is `interval / 10`
-        // rather than a full cycle. We poll the atomic at 100ms
-        // granularity — plenty fast for human-observable shutdown.
-        let mut slept = Duration::ZERO;
-        let step = Duration::from_millis(100);
-        while slept < remaining && !stop.load(Ordering::Relaxed) {
-            let chunk = step.min(remaining - slept);
-            tokio::time::sleep(chunk).await;
-            slept += chunk;
-        }
+    let target = start + opts.interval.saturating_mul(seq as u32);
+    sleep_until_or_stopped(tokio::time::Instant::from_std(target), stop).await;
+}
+
+/// Sleep until `target`, waking as soon as a stop is requested. One timer
+/// and one notification, no polling.
+async fn sleep_until_or_stopped(target: tokio::time::Instant, stop: &StopSignal) {
+    if stop.is_stopped() {
+        return;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep_until(target) => {}
+        _ = stop.notify.notified() => {}
     }
 }
 
@@ -643,7 +701,9 @@ fn snapshot_from_collection_data(
 ) -> Snapshot {
     let mut snap = Snapshot {
         schema: SNAPSHOT_SCHEMA_VERSION,
-        timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        timestamp: jiff::Timestamp::now()
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string(),
         hostname: "remote".to_string(),
         gpus: None,
         cpus: None,
@@ -672,15 +732,16 @@ fn snapshot_from_collection_data(
 }
 
 /// Register signal handlers to cleanly terminate the recorder on
-/// SIGTERM / SIGINT (Ctrl-C). The flag is polled in the record loop so
-/// we can finish the in-flight frame, flush the encoder, and close the
-/// file before exiting.
-fn install_signal_handlers(stop: Arc<AtomicBool>) {
+/// SIGTERM / SIGINT (Ctrl-C). The record loop checks the flag between
+/// frames and is woken out of its sleep by the notification, so we can
+/// finish the in-flight frame, flush the encoder, and close the file
+/// before exiting.
+fn install_signal_handlers(stop: Arc<StopSignal>) {
     {
         let stop = stop.clone();
         tokio::spawn(async move {
             let _ = tokio::signal::ctrl_c().await;
-            stop.store(true, Ordering::Relaxed);
+            stop.stop();
         });
     }
     #[cfg(unix)]
@@ -691,7 +752,7 @@ fn install_signal_handlers(stop: Arc<AtomicBool>) {
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             {
                 sig.recv().await;
-                stop.store(true, Ordering::Relaxed);
+                stop.stop();
             }
         });
     }
@@ -799,13 +860,102 @@ fn codec_extension_mismatch(path: &Path, compress: Option<RecordCompression>) ->
 }
 
 /// Allow the CLI layer to re-expose `SnapshotOptions` via this module for
-/// discovery, without making it a required re-export.
-#[allow(dead_code)]
+/// discovery, without making it a required re-export. The leading
+/// underscore keeps it out of the dead-code lint.
 fn _type_check_snapshot_reexport(_: SnapshotOptions) {}
+
+#[cfg(test)]
+mod remote_hostfile_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stop request ends the inter-frame sleep at once: notified 1.5 s
+    /// into a 10 s interval, the sleep returns at 1.5 s. The old loop
+    /// polled the flag every 100 ms instead.
+    #[tokio::test(start_paused = true)]
+    async fn sleep_returns_as_soon_as_a_stop_is_requested() {
+        let stop = Arc::new(StopSignal::default());
+        let started = tokio::time::Instant::now();
+        let target = started + Duration::from_secs(10);
+
+        let signal = stop.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            signal.stop();
+        });
+
+        sleep_until_or_stopped(target, &stop).await;
+        assert_eq!(started.elapsed(), Duration::from_millis(1_500));
+        assert!(stop.is_stopped());
+    }
+
+    /// Without a stop the sleep lasts exactly until the tick boundary,
+    /// and a stop requested while the loop was busy (no sleeper to wake)
+    /// still makes the next sleep return immediately.
+    #[tokio::test(start_paused = true)]
+    async fn sleep_runs_to_the_boundary_and_honours_an_earlier_stop() {
+        let stop = StopSignal::default();
+        let started = tokio::time::Instant::now();
+        sleep_until_or_stopped(started + Duration::from_secs(10), &stop).await;
+        assert_eq!(started.elapsed(), Duration::from_secs(10));
+
+        stop.stop();
+        let before = tokio::time::Instant::now();
+        sleep_until_or_stopped(before + Duration::from_secs(10), &stop).await;
+        assert_eq!(before.elapsed(), Duration::ZERO);
+    }
+
+    /// Issue #530: a zero interval is raised to the minimum at the point
+    /// of use, and longer intervals pass through unchanged.
+    #[test]
+    fn a_zero_interval_is_raised_to_the_minimum() {
+        assert_eq!(effective_interval(Duration::ZERO), MIN_INTERVAL);
+        assert_eq!(effective_interval(Duration::from_nanos(1)), MIN_INTERVAL);
+        assert_eq!(
+            effective_interval(Duration::from_millis(300)),
+            Duration::from_millis(300)
+        );
+        assert_eq!(
+            effective_interval(Duration::from_secs(3)),
+            Duration::from_secs(3)
+        );
+    }
+
+    /// With the clamped interval, consecutive tick targets advance, so
+    /// `sleep_until_next` actually sleeps instead of returning at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_clamped_zero_interval_still_advances_the_tick() {
+        let opts = RecorderOptions {
+            output: PathBuf::from("unused.ndjson"),
+            interval: effective_interval(Duration::ZERO),
+            duration: None,
+            source: RecordSource::Local,
+            hosts: Vec::new(),
+            hostfile: None,
+            includes: SnapshotIncludes {
+                gpu: true,
+                cpu: false,
+                memory: false,
+                chassis: false,
+                process: false,
+                storage: false,
+            },
+            max_size: 0,
+            max_files: 1,
+            codec: Codec::Plain,
+        };
+        let stop = Arc::new(StopSignal::default());
+        let start = std::time::Instant::now();
+        let before = tokio::time::Instant::now();
+        sleep_until_next(&opts, start, 3, &stop).await;
+        assert!(
+            before.elapsed() >= MIN_INTERVAL * 2,
+            "{:?}",
+            before.elapsed()
+        );
+    }
 
     #[test]
     fn fixed_tick_metadata_reports_lateness_and_missed_boundaries() {

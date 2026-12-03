@@ -29,6 +29,8 @@
 // * The replayer reads a very large stream without loading the whole
 //   file into memory (line-iterator discipline).
 
+#![cfg(feature = "cli")]
+
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -39,24 +41,16 @@ use all_smi::snapshot::SNAPSHOT_SCHEMA_VERSION;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 
-// The record & replay modules live behind the binary crate (see
-// src/main.rs). Re-declaring them here as path-style modules is
-// impractical, so these tests target the shared serializer (which IS
-// public via the library) plus a thin replayer exported through the
-// binary-crate's library reach-in. Because the binary crate re-exports
-// nothing, we instead read the resulting NDJSON bytes ourselves for the
-// write path, and we construct a Replayer via its public `open` API for
-// the read path.
+// These tests target the shared serializer, which is public in the
+// library. The record module is also reachable as the hidden
+// `all_smi::record` under the `cli` feature, but the tests stay on the
+// wire format: they read the resulting NDJSON bytes themselves rather
+// than going through the recorder's internals.
 
 /// Minimal snapshot fixture with just enough detail for replay to have
 /// something to serialize.
 fn fixture_snapshot(ts_secs: i64, hostname: &str) -> Snapshot {
-    use chrono::{TimeZone, Utc};
-    let ts = Utc
-        .timestamp_opt(ts_secs, 0)
-        .single()
-        .unwrap()
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let ts = jiff::Timestamp::from_second(ts_secs).unwrap().to_string();
     Snapshot {
         schema: SNAPSHOT_SCHEMA_VERSION,
         timestamp: ts,
@@ -134,10 +128,9 @@ fn write_ndjson_zst(path: &Path, n: u64) {
     enc.finish().unwrap();
 }
 
-// The Replayer type is only reachable via the binary crate, not the
-// library. Tests that need a Replayer parse the file through a
-// minimal re-impl: use `serde_json` to walk each line and assert the
-// frame count / timestamps match what we wrote.
+// Tests here parse the file through a minimal re-impl instead of the
+// Replayer: use `serde_json` to walk each line and assert the frame
+// count / timestamps match what we wrote.
 //
 // This is deliberately lightweight: the Replayer's full behaviour
 // (cache eviction, seek fast-path) is exercised by the unit tests in
@@ -332,9 +325,9 @@ fn seek_without_index_frames_linear_scan() {
     let target = &frames[target_idx];
     let first = &frames[0];
     // Both timestamps should parse; delta should be ~10 seconds.
-    let first_ts = chrono::DateTime::parse_from_rfc3339(&first.timestamp).unwrap();
-    let target_ts = chrono::DateTime::parse_from_rfc3339(&target.timestamp).unwrap();
-    let delta = (target_ts - first_ts).num_seconds();
+    let first_ts = first.timestamp.parse::<jiff::Timestamp>().unwrap();
+    let target_ts = target.timestamp.parse::<jiff::Timestamp>().unwrap();
+    let delta = target_ts.duration_since(first_ts).as_secs();
     assert_eq!(delta, 10);
     let _ = Duration::from_secs;
 }

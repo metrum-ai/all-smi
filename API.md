@@ -22,6 +22,8 @@ all-smi api --listen ::1 --port 9090
 
 Metrics are available at `http://localhost:9090/metrics`. The default bind address is `0.0.0.0`; use `--bind 127.0.0.1` or `--bind ::1` to restrict the TCP listener to loopback. An `IP:port` value such as `--bind 127.0.0.1:9090` is also accepted; its port takes precedence over `--port`.
 
+The body follows the Prometheus text exposition format strictly: each metric family has one `# HELP` line, one `# TYPE` line, and all of its samples directly after them, so it passes `promtool check metrics` on hosts with any number of devices. Families appear in the order they are first produced; identify series by name and labels, not by line position.
+
 ### Unix Domain Socket Support (Unix Only)
 
 For local IPC scenarios, API mode supports Unix Domain Sockets:
@@ -107,8 +109,16 @@ same schema as the `snapshot` subcommand (`schema: 1`).
 
 One-shot JSON payload reflecting the latest collection cycle. When the
 last cached frame is older than `2 × interval` (or no cycle has
-completed yet), the handler forces a fresh collection so the response
-never silently serves stale data.
+completed yet), the handler waits up to one interval for the next
+collection cycle and, if none arrives, runs a fresh collection so the
+response never silently serves stale data. A fresh collection is reused
+for requests that arrive within the next interval and ask for sections it
+covers.
+
+Each entry of `errors` has a `section`, a `kind` (`timeout`, `panic`,
+`error`, or `busy`) and a `message`. `busy` means the section was skipped
+because its previous reader call has not returned yet; the section is
+absent from that response and comes back once the reader does.
 
 ```
 GET /snapshot
@@ -632,7 +642,7 @@ The telemetry gauges above (`all_smi_tenstorrent_voltage_volts`, `all_smi_tensto
 
 The rename is visible outside Prometheus too. Snapshot JSON and CSV expose `detail` verbatim, so a query path such as `detail.AI Clock` becomes `detail.aiclk_mhz`, and the value is now `800` rather than `"800MHz"`. The full mapping is `VDD Voltage` to `voltage`, `Current` to `current`, `ASIC Temperature` to `asic_temperature`, `VR Temperature` to `vreg_temperature`, `Inlet Temperature` to `inlet_temperature`, `AI Clock` to `aiclk_mhz`, `ARC Clock` to `arcclk_mhz`, and `AXI Clock` to `axiclk_mhz`.
 
-The same convention now covers the static details and the health registers. The reader writes its board, firmware and PCIe information under the snake_case keys its exporter reads (`board_type`, `board_id`, `arc_fw_version`, `eth_fw_version`, `fw_date`, `ddr_fw_version`, `spibootrom_fw_version`, `pcie_address`, `pcie_vendor_id`, `pcie_device_id`, `pcie_link_gen`, `pcie_link_width`), which renames the corresponding snapshot JSON and CSV fields the same way; in the `all_smi_gpu_info` label set the names are unchanged except `pcie_generation`, which becomes `pcie_link_gen`, and the `pcie_link_width` value is now a bare lane count (`16`) rather than `x16`. The reader also populates the health and status values luwen already reported (`faults`, `throttler`, `arc0_health`, `arc3_health`, `pcie_status`, `eth_status0`, `eth_status1`, `ddr_status`, `fan_speed`, `fan_rpm`, `heartbeat`, `tdp_limit`, `tdc_limit`, `thermal_limit`, `dram_speed`), so the board, firmware, health, fan, PCIe and DRAM series above all appear; the register keys travel as their own series and never as `all_smi_gpu_info` labels. `all_smi_tenstorrent_collection_method_info`, `all_smi_tenstorrent_outlet1_temperature_celsius`, `all_smi_tenstorrent_outlet2_temperature_celsius` and `all_smi_tenstorrent_power_raw_watts` are gone: luwen exposes no outlet sensor, the collection method is already an `all_smi_gpu_info` label (`lib_name` = `Luwen`), and the raw power reading already ships as `all_smi_gpu_power_consumption_watts`.
+The same convention now covers the static details and the health registers. The reader writes its board, firmware and PCIe information under the snake_case keys its exporter reads (`board_type`, `board_id`, `arc_fw_version`, `eth_fw_version`, `fw_date`, `ddr_fw_version`, `spibootrom_fw_version`, `pcie_address`, `pcie_vendor_id`, `pcie_device_id`, `pcie_link_gen`, `pcie_link_width`), which renames the corresponding snapshot JSON and CSV fields the same way; in the `all_smi_gpu_info` label set the names are unchanged except `pcie_generation`, which becomes `pcie_link_gen`, and the `pcie_link_width` value is now a bare lane count (`16`) rather than `x16`. The reader also populates the health and status values luwen already reported (`faults`, `throttler`, `arc0_health`, `arc3_health`, `pcie_status`, `eth_status0`, `eth_status1`, `ddr_status`, `fan_speed`, `fan_rpm`, `heartbeat`, `tdp_limit`, `tdc_limit`, `thermal_limit`, `dram_speed`), so the board, firmware, health, fan, PCIe and DRAM series above all appear; the register keys travel as their own series and never as `all_smi_gpu_info` labels. The limits are decoded, not raw registers: on Wormhole the TDP and TDC limits are the upper 16 bits of the `tdp` and `tdc` registers (the lower halves are the live power and current) and the thermal limit is the lower 16 bits of `thm_limits`, as tt-smi reads them; Blackhole reports the TDP and TDC limits in their own telemetry tags. A limit the firmware does not report is omitted. The ARC firmware version carries all four register bytes (`2.25.0.0`, not `25.0.0`) and is omitted on Blackhole, whose firmware does not fill the register. Total memory and the TDP that `all_smi_gpu_utilization` divides by are per ASIC, because each n300 appears as its local ASIC: 12 GiB and 160 W on n150, 12 GiB and 150 W on n300. `all_smi_tenstorrent_collection_method_info`, `all_smi_tenstorrent_outlet1_temperature_celsius`, `all_smi_tenstorrent_outlet2_temperature_celsius` and `all_smi_tenstorrent_power_raw_watts` are gone: luwen exposes no outlet sensor, the collection method is already an `all_smi_gpu_info` label (`lib_name` = `Luwen`), and the raw power reading already ships as `all_smi_gpu_power_consumption_watts`.
 
 ### Rebellions NPU Metrics
 
@@ -696,23 +706,12 @@ so every ATOM+ device reports its own power and publishes no
 | `all_smi_gpu_info`                    | NPU device information     | info    | `gpu_index`, `gpu_name`, `driver_version` |
 
 #### Furiosa-Specific Metrics
-| Metric                                      | Description                            | Unit    | Labels                                                               |
-|---------------------------------------------|----------------------------------------|---------|----------------------------------------------------------------------|
-| `all_smi_furiosa_device_info`               | Device architecture and model info     | info    | `npu`, `instance`, `npu_uuid`, `npu_index`, `architecture`, `model`         |
-| `all_smi_furiosa_firmware_info`             | NPU firmware version                   | info    | `npu`, `instance`, `npu_uuid`, `npu_index`, `firmware_version`              |
-| `all_smi_furiosa_pert_info`                 | PERT (runtime) version                 | info    | `npu`, `instance`, `npu_uuid`, `npu_index`, `pert_version`                  |
-| `all_smi_furiosa_liveness_status`           | Device liveness status                 | gauge   | `npu`, `instance`, `npu_uuid`, `npu_index`                                  |
-| `all_smi_furiosa_core_count`                | Number of cores in NPU                 | gauge   | `npu`, `instance`, `npu_uuid`, `npu_index`                                  |
-| `all_smi_furiosa_core_status`               | Core availability status               | gauge   | `npu`, `instance`, `npu_uuid`, `npu_index`, `core`                          |
-| `all_smi_furiosa_pe_utilization`            | Processing Element utilization         | percent | `npu`, `instance`, `npu_uuid`, `npu_index`, `core`                          |
-| `all_smi_furiosa_core_frequency_mhz`        | Per-core frequency                     | MHz     | `npu`, `instance`, `npu_uuid`, `npu_index`, `core`                          |
-| `all_smi_furiosa_power_governor_info`       | Power governor mode                    | info    | `npu`, `instance`, `npu_uuid`, `npu_index`, `governor`                      |
-| `all_smi_furiosa_error_count`               | Cumulative error count                 | counter | `npu`, `instance`, `npu_uuid`, `npu_index`                                  |
-| `all_smi_furiosa_pcie_generation`           | PCIe generation                        | gauge   | `npu`, `instance`, `npu_uuid`, `npu_index`                                  |
-| `all_smi_furiosa_pcie_width`                | PCIe link width                        | gauge   | `npu`, `instance`, `npu_uuid`, `npu_index`                                  |
-| `all_smi_furiosa_memory_bandwidth_utilization` | Memory bandwidth utilization        | percent | `npu`, `instance`, `npu_uuid`, `npu_index`                                  |
+| Metric                                   | Description                                      | Unit    | Labels                                                  |
+|------------------------------------------|--------------------------------------------------|---------|---------------------------------------------------------|
+| `all_smi_furiosa_firmware_info`          | NPU firmware version                             | info    | `npu`, `instance`, `npu_uuid`, `npu_index`, `version`   |
+| `all_smi_furiosa_pe_utilization_percent` | Utilization of one Processing Element (PE), one row per PE in ascending core order | percent | `npu`, `instance`, `npu_uuid`, `npu_index`, `pe` |
 
-Note: Furiosa NPUs use the RNGD architecture with 8 cores per NPU. Each core contains multiple Processing Elements (PEs) that handle neural network computations. The power governor supports OnDemand mode for dynamic power management.
+Note: Furiosa NPUs use the RNGD architecture with 8 cores per NPU. `all_smi_gpu_utilization` for a Furiosa NPU is the average of its PE readings (each clamped to 0-100, non-finite readings ignored) on both collection paths (the `furiosa-smi` CLI and the `furiosa` feature's furiosa-smi-rs backend). Because PEs are allocated to workloads in groups, a fully busy allocation can read as a low card average; `all_smi_furiosa_pe_utilization_percent` shows each PE. The per-PE readings are never labels on `all_smi_gpu_info`.
 
 ### AMD XDNA NPU Metrics (Linux)
 
@@ -1131,20 +1130,14 @@ all_smi_rebellions_status == 0
 
 ### Furiosa NPU Specific
 ```promql
-# NPUs with unavailable cores
-all_smi_furiosa_core_status == 0
+# Busiest PE of each NPU (the card utilization is the PE average)
+max by (instance, npu_index) (all_smi_furiosa_pe_utilization_percent)
 
-# Average PE utilization across all cores
-avg by (instance) (all_smi_furiosa_pe_utilization)
+# PEs saturated while the card average stays low
+all_smi_furiosa_pe_utilization_percent > 95
 
-# NPUs with high error rates
-rate(all_smi_furiosa_error_count[5m]) > 0.1
-
-# Power governor not in OnDemand mode
-all_smi_furiosa_power_governor_info{governor!="OnDemand"}
-
-# Memory bandwidth bottleneck detection
-all_smi_furiosa_memory_bandwidth_utilization > 80
+# Firmware version per NPU
+all_smi_furiosa_firmware_info
 ```
 
 ### Intel Gaudi NPU Specific
@@ -1298,21 +1291,13 @@ groups:
         annotations:
           summary: "Rebellions NPU {{ $labels.instance }} stuck in low performance state {{ $labels.pstate }}"
           
-      - alert: FuriosaNPUCoreFailure
-        expr: all_smi_furiosa_core_status == 0
-        for: 1m
-        labels:
-          severity: critical
-        annotations:
-          summary: "Furiosa NPU {{ $labels.instance }} has unavailable core {{ $labels.core }}"
-          
-      - alert: FuriosaNPUHighErrorRate
-        expr: rate(all_smi_furiosa_error_count[5m]) > 1
-        for: 5m
+      - alert: FuriosaNPUPeSaturated
+        expr: all_smi_furiosa_pe_utilization_percent > 98
+        for: 10m
         labels:
           severity: warning
         annotations:
-          summary: "Furiosa NPU {{ $labels.instance }} experiencing high error rate"
+          summary: "Furiosa NPU {{ $labels.instance }} PE {{ $labels.pe }} saturated"
 
       - alert: GaudiNPUHighTemperature
         expr: all_smi_gaudi_temperature_celsius > 80

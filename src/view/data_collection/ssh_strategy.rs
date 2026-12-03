@@ -35,7 +35,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::Utc;
 use tokio::sync::{Mutex, Semaphore};
 
 use crate::app_state::{AppState, ConnectionStatus};
@@ -255,14 +254,6 @@ impl DataCollectionStrategy for SshStrategy {
         state.loading = false;
         state.mark_collector_data_changed();
     }
-
-    fn strategy_type(&self) -> &str {
-        "ssh"
-    }
-
-    async fn is_ready(&self) -> bool {
-        true
-    }
 }
 
 /// Per-host collection driver. Returns `Ok((gpus, status))` on success
@@ -320,10 +311,8 @@ async fn collect_one_host(
             let params = ConnectParams {
                 target: target.clone(),
                 explicit_key: config.explicit_key.clone(),
-                strict_host_key: config.strict_host_key,
                 connect_timeout: config.connect_timeout,
                 inactivity: crate::network::ssh_client::DEFAULT_INACTIVITY,
-                known_hosts: config.known_hosts.clone(),
             };
 
             match SshSession::connect(params, Arc::clone(&verifier)).await {
@@ -425,7 +414,9 @@ async fn exec_and_parse(
     mut status: ConnectionStatus,
 ) -> Result<(Vec<GpuInfo>, ConnectionStatus), (ConnectionStatus,)> {
     status.transport_chip = Some(transport.chip_label().to_string());
-    let timestamp = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let timestamp = jiff::Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
 
     let cmd = match transport {
         SshTransport::Native => NATIVE_SNAPSHOT_CMD,

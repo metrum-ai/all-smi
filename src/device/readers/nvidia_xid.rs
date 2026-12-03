@@ -85,70 +85,85 @@ fn xid_watcher_loop() {
     use std::thread;
     use std::time::Duration;
 
-    let set = match super::nvidia_nvml::with_shared_nvml(|nvml| {
-        let Ok(mut set) = nvml.create_event_set() else {
-            return None;
-        };
-        let want = EventTypes::CRITICAL_XID_ERROR
-            | EventTypes::DOUBLE_BIT_ECC_ERROR
-            | EventTypes::SINGLE_BIT_ECC_ERROR;
-        let Ok(count) = nvml.device_count() else {
-            return None;
-        };
-        for i in 0..count {
-            let Ok(device) = nvml.device_by_index(i) else {
-                continue;
-            };
-            let Ok(supported) = device.supported_event_types() else {
-                continue;
-            };
-            let events = supported & want;
-            if events.is_empty() {
-                continue;
-            }
-            match device.register_events(events, set) {
-                Ok(s) => set = s,
-                Err(_) => return None,
-            }
-        }
-        Some(set)
-    }) {
-        Ok(Some(set)) => set,
-        _ => return,
-    };
-
     loop {
-        // NVML thread safety is the documented default, but GPM sampling is
-        // explicitly not thread-safe. Keep event waits serialized with GPM
-        // calls and cap their lock hold to 1 ms. The longer idle backoff below
-        // preserves low polling overhead when no event is queued.
-        let event = super::nvidia_nvml::with_shared_nvml(|_| match set.wait(1) {
-            Ok(data) => {
-                let uuid = data.device.uuid().unwrap_or_else(|_| "unknown".to_string());
-                let xid = if data.event_type.contains(EventTypes::CRITICAL_XID_ERROR) {
-                    match data.event_data {
-                        Some(XidError::Value(v)) => Some(v as u32),
-                        Some(XidError::Unknown) | None => Some(999),
-                    }
-                } else if data.event_type.contains(EventTypes::DOUBLE_BIT_ECC_ERROR) {
-                    Some(48)
-                } else if data.event_type.contains(EventTypes::SINGLE_BIT_ECC_ERROR) {
-                    Some(94)
-                } else {
-                    None
+        let Ok(nvml) = super::nvidia_nvml::with_shared_nvml(std::sync::Arc::clone) else {
+            thread::sleep(Duration::from_secs(1));
+            continue;
+        };
+        let set = match super::nvidia_nvml::serialized(|| {
+            let Ok(mut set) = nvml.create_event_set() else {
+                return None;
+            };
+            let want = EventTypes::CRITICAL_XID_ERROR
+                | EventTypes::DOUBLE_BIT_ECC_ERROR
+                | EventTypes::SINGLE_BIT_ECC_ERROR;
+            let Ok(count) = nvml.device_count() else {
+                return None;
+            };
+            for i in 0..count {
+                let Ok(device) = nvml.device_by_index(i) else {
+                    continue;
                 };
-                xid.map(|xid| (uuid, xid))
+                let Ok(supported) = device.supported_event_types() else {
+                    continue;
+                };
+                let events = supported & want;
+                if events.is_empty() {
+                    continue;
+                }
+                match device.register_events(events, set) {
+                    Ok(s) => set = s,
+                    Err(_) => return None,
+                }
             }
-            Err(_) => None,
-        });
-        if let Ok(Some((uuid, xid))) = event {
-            // std::sync::Mutex is not fair: briefly yield after each event so
-            // a queued XID burst cannot repeatedly reacquire API_LOCK ahead
-            // of reader polls. Update the independent event state unlocked.
-            record_event(uuid, xid);
-            thread::sleep(Duration::from_millis(1));
-        } else {
-            thread::sleep(Duration::from_millis(50));
+            Some(set)
+        }) {
+            Some(set) => set,
+            _ => return,
+        };
+
+        loop {
+            // NVML thread safety is the documented default, but GPM sampling is
+            // explicitly not thread-safe. Keep event waits serialized with GPM
+            // calls and cap their lock hold to 1 ms. The longer idle backoff below
+            // preserves low polling overhead when no event is queued.
+            let event = super::nvidia_nvml::with_shared_nvml(|current| {
+                if !std::sync::Arc::ptr_eq(current, &nvml) {
+                    return None;
+                }
+                Some(match set.wait(1) {
+                    Ok(data) => {
+                        let uuid = data.device.uuid().unwrap_or_else(|_| "unknown".to_string());
+                        let xid = if data.event_type.contains(EventTypes::CRITICAL_XID_ERROR) {
+                            match data.event_data {
+                                Some(XidError::Value(v)) => Some(v as u32),
+                                Some(XidError::Unknown) | None => Some(999),
+                            }
+                        } else if data.event_type.contains(EventTypes::DOUBLE_BIT_ECC_ERROR) {
+                            Some(48)
+                        } else if data.event_type.contains(EventTypes::SINGLE_BIT_ECC_ERROR) {
+                            Some(94)
+                        } else {
+                            None
+                        };
+                        xid.map(|xid| (uuid, xid))
+                    }
+                    Err(_) => None,
+                })
+            });
+            let Ok(Some(event)) = event else {
+                break;
+            };
+            if let Some((uuid, xid)) = event {
+                // std::sync::Mutex is not fair: briefly yield after each event so
+                // a queued XID burst cannot repeatedly reacquire API_LOCK ahead
+                // of reader polls. Update the independent event state unlocked.
+                record_event(uuid, xid);
+                thread::sleep(Duration::from_millis(1));
+            } else {
+                thread::sleep(Duration::from_millis(50));
+            }
         }
+        super::nvidia_nvml::serialized(|| drop(set));
     }
 }

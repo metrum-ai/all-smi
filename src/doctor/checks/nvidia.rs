@@ -20,8 +20,9 @@
 use std::time::Duration;
 
 use crate::device::platform_detection::has_nvidia;
+use crate::device::readers::nvml_handle::probe_shared_nvml;
 use crate::doctor::exec::{try_exec, which};
-use crate::doctor::types::{Check, CheckCtx, CheckResult, Severity};
+use crate::doctor::types::{Check, CheckCtx, CheckResult};
 
 static CHECKS: &[&Check] = &[
     &NVML_LOADABLE,
@@ -42,35 +43,30 @@ pub fn checks() -> &'static [&'static Check] {
 static NVML_LOADABLE: Check = Check {
     id: "nvidia.nvml.loadable",
     title: "NVML library loadable",
-    severity_on_fail: Severity::Error,
     run: check_nvml_loadable,
 };
 
 static SMI_BINARY: Check = Check {
     id: "nvidia.smi.binary",
     title: "nvidia-smi binary",
-    severity_on_fail: Severity::Warn,
     run: check_smi,
 };
 
 static DRIVER_VERSION: Check = Check {
     id: "nvidia.driver.version",
     title: "Driver version",
-    severity_on_fail: Severity::Warn,
     run: check_driver_version,
 };
 
 static VISIBLE_ENV: Check = Check {
     id: "nvidia.env.visible_devices",
     title: "NVIDIA_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES",
-    severity_on_fail: Severity::Info,
     run: check_visible_env,
 };
 
 static MIG_MODE: Check = Check {
     id: "nvidia.mig.mode",
     title: "MIG mode",
-    severity_on_fail: Severity::Info,
     run: check_mig,
 };
 
@@ -109,11 +105,13 @@ fn check_nvml_loadable(_ctx: &CheckCtx) -> CheckResult {
         return CheckResult::Skip(nvidia_absent_reason());
     }
 
-    // The `nvml-wrapper` crate loads libnvidia-ml via dlopen on first
-    // Nvml::init(). Attempting the init is the cheapest authoritative test:
-    // if the library is missing or the driver isn't usable, init() fails
-    // with a discriminator error.
-    match crate::device::readers::nvidia_nvml::shared_nvml() {
+    // Attempting NVML init is the cheapest authoritative test: if the
+    // library is missing or the driver isn't usable, init fails with a
+    // discriminator error. It goes through the process-wide handle the
+    // readers use (#488), whose error displays the NVML text unchanged, so
+    // the fix hints below still key on it. The probe ignores the readers'
+    // back-off, so a failure cached minutes ago is not reported as current.
+    match crate::device::readers::nvidia_nvml::serialized(probe_shared_nvml) {
         Ok(_) => CheckResult::Pass("NVML initialised".to_string()),
         Err(e) => {
             let msg = e.to_string();
@@ -325,7 +323,9 @@ fn check_gpm_supported(_ctx: &CheckCtx) -> CheckResult {
     if !has_nvidia() {
         return CheckResult::Skip(nvidia_absent_reason());
     }
-    match crate::device::readers::nvidia_nvml::with_shared_nvml(check_gpm_supported_nvml) {
+    match crate::device::readers::nvidia_nvml::with_shared_nvml(|nvml| {
+        check_gpm_supported_nvml(nvml)
+    }) {
         Ok(result) => result,
         Err(e) => CheckResult::Skip(format!("NVML init failed: {e}")),
     }

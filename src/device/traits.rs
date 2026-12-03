@@ -54,11 +54,6 @@ pub trait GpuReader: Send + Sync {
     /// Returns `None` when no device with `uuid` is currently visible to this
     /// reader (e.g., the device was removed, the driver lost it, or the UUID
     /// belongs to a different reader's domain).
-    // `#[allow(dead_code)]`: the default body is dispatched into via
-    // `AllSmi::get_gpu_by_uuid`. The binary target does not exercise that
-    // call path directly, which triggers a spurious unused-warning on the
-    // trait method in `--bin all-smi --tests` builds.
-    #[allow(dead_code)]
     fn get_gpu_info_by_uuid(&self, uuid: &str) -> Option<GpuInfo> {
         self.get_gpu_info().into_iter().find(|g| g.uuid == uuid)
     }
@@ -75,6 +70,20 @@ pub trait GpuReader: Send + Sync {
             .collect();
         let gpu_only = processes.into_iter().filter(|p| p.uses_gpu).collect();
         (gpu_only, pids)
+    }
+
+    /// Whether [`GpuReader::get_process_info`] merges this reader's GPU rows
+    /// into the system process table, rather than returning GPU rows only.
+    /// A reader that reports `true` may still return an empty list when no
+    /// process uses its GPU (the Windows AMD and Intel readers do).
+    ///
+    /// When any reader in a set reports `true`,
+    /// [`crate::device::process_list::collect_process_rows`] runs one system
+    /// process pass for the whole set and merges every reader's
+    /// [`GpuReader::get_gpu_processes`] rows into it, instead of
+    /// concatenating per-reader system lists.
+    fn includes_system_processes(&self) -> bool {
+        false
     }
 
     /// Collect per-GPU vGPU host and instance information.

@@ -43,7 +43,6 @@
 //! per-card `Mutex` so concurrent invocation is safe (just serialised
 //! per card).
 
-#![allow(dead_code)] // Some helpers are unused on the non-target OS half.
 #![allow(non_camel_case_types)] // FFI handle wrappers mirror C type names.
 
 mod api;
@@ -57,8 +56,7 @@ mod refresh;
 mod tests;
 
 pub use apply::{ApplyPlatform, apply_to_gpu_info};
-#[allow(unused_imports)]
-// `normalise_pci_bdf` is consumed by the per-OS readers wired in commits 3-4.
+#[cfg_attr(not(target_os = "linux"), allow(unused_imports))] // Only the Linux reader uses it.
 pub use loader::normalise_pci_bdf;
 pub use loader::prepare_sysman_env_for_legacy_runtime;
 pub(crate) use loader::with_runtime;
@@ -353,6 +351,7 @@ pub fn engine_count(state: &LevelZeroState) -> usize {
 /// stable, parseable form across driver versions).
 ///
 /// Returns an empty list when the L0 runtime is unavailable.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))] // Only the Windows reader uses it.
 pub fn enumerated_pci_bdfs() -> Vec<String> {
     with_runtime(|runtime| {
         let mut keys: Vec<String> = runtime.devices_by_pci.keys().cloned().collect();
@@ -377,6 +376,7 @@ pub fn is_bound(state: &LevelZeroState) -> bool {
 /// Build a stable, deterministic ordering of engine labels for the
 /// detail map. Exposed via `Vec<(&'static str, f64)>` everywhere; this
 /// helper is exported only for testability.
+#[cfg(test)]
 pub(crate) fn sort_engine_entries(engines: &mut [(&'static str, f64)]) {
     engines.sort_by(|a, b| label_order(a.0).cmp(&label_order(b.0)).then(a.0.cmp(b.0)));
 }

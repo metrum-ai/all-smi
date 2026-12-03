@@ -20,7 +20,6 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{SnapshotArgs, SnapshotFormat, SnapshotIncludes};
@@ -74,16 +73,6 @@ impl Default for SnapshotOptions {
 }
 
 impl SnapshotOptions {
-    /// Construct options from parsed CLI args.
-    ///
-    /// Thin wrapper over [`Self::from_args_with_settings`] with no
-    /// config layer — kept as the legacy entry point for library
-    /// consumers and tests that never need the `[snapshot]` section.
-    #[allow(dead_code)]
-    pub fn from_args(args: &SnapshotArgs) -> Result<Self> {
-        Self::from_args_with_settings(args, None)
-    }
-
     /// Construct options merging CLI args with `[snapshot]` config
     /// defaults. Precedence (highest → lowest):
     ///
@@ -93,9 +82,8 @@ impl SnapshotOptions {
     /// * Compiled defaults (json, auto-TTY pretty)
     ///
     /// Called from `main.rs` once the merged [`SnapshotSettings`] are
-    /// available. The legacy [`Self::from_args`] wrapper feeds `None`
-    /// for callers (tests, library consumers) that do not care about
-    /// the config layer.
+    /// available. Callers that do not care about the config layer pass
+    /// `None`.
     pub fn from_args_with_settings(
         args: &SnapshotArgs,
         settings: Option<&SnapshotSettings>,
@@ -156,7 +144,9 @@ pub struct SnapshotError {
     /// Short section identifier (`"gpu"`, `"cpu"`, `"memory"`,
     /// `"chassis"`, `"process"`, `"storage"`).
     pub section: String,
-    /// Error kind: `"timeout"`, `"panic"`, or `"error"`.
+    /// Error kind: `"timeout"`, `"panic"`, `"error"`, or `"busy"` (a gated
+    /// collection skipped the section because its previous reader call is
+    /// still running).
     pub kind: String,
     pub message: String,
 }
@@ -201,7 +191,9 @@ impl Snapshot {
     pub(crate) fn new(hostname: String) -> Self {
         Self {
             schema: SNAPSHOT_SCHEMA_VERSION,
-            timestamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            timestamp: jiff::Timestamp::now()
+                .strftime("%Y-%m-%dT%H:%M:%SZ")
+                .to_string(),
             hostname,
             gpus: None,
             cpus: None,

@@ -16,6 +16,8 @@
 #[cfg(target_os = "linux")]
 pub use readers::google_tpu::get_tpu_status_message;
 pub use readers::nvidia::get_nvml_status_message;
+#[doc(hidden)]
+pub use readers::nvml_handle::shared_nvml_present;
 #[cfg(target_os = "linux")]
 pub use readers::tenstorrent::get_tenstorrent_status_message;
 
@@ -45,6 +47,15 @@ pub mod cpu_windows_arm;
 // Windows temperature fallback chain
 #[cfg(target_os = "windows")]
 pub mod windows_temp;
+// Scheduling and backoff for that chain (issue #501); pure, so compiled
+// under `test` everywhere.
+#[cfg(any(target_os = "windows", test))]
+pub mod windows_temp_chain;
+// Dedicated WMI worker thread owning one connection per namespace (issue
+// #501). The connection cache is generic and tested everywhere; the worker
+// itself is Windows-only.
+#[cfg(any(target_os = "windows", test))]
+pub mod windows_wmi_worker;
 // ACPI thermal-zone conversion used by `windows_temp`; pure, so compiled
 // under `test` everywhere (issue #459).
 #[cfg(any(target_os = "windows", test))]
@@ -72,10 +83,8 @@ pub mod hlsmi;
 
 /* Refactored modules */
 pub mod common;
-pub mod container_utils;
 pub mod platform_detection;
 pub mod process_list;
-pub mod process_utils;
 pub mod reader_factory;
 pub mod readers;
 pub mod traits;

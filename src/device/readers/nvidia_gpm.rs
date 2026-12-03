@@ -72,12 +72,32 @@ const IDS: &[GpmMetricId] = &[
     GpmMetricId::Nvofa1Util,
 ];
 
+/// A weak reference distinguishes handle generations even if a driver reload
+/// leaves the device UUID unchanged. It never keeps a dead NVML session open.
+struct RetainedSample<T> {
+    owner: std::sync::Weak<T>,
+    bits: usize,
+}
+
+impl<T> RetainedSample<T> {
+    fn new(owner: &std::sync::Arc<T>, bits: usize) -> Self {
+        Self {
+            owner: std::sync::Arc::downgrade(owner),
+            bits,
+        }
+    }
+
+    fn belongs_to(&self, owner: &std::sync::Arc<T>) -> bool {
+        self.owner.ptr_eq(&std::sync::Arc::downgrade(owner))
+    }
+}
+
 /// Per-device previous GPM sample handles, keyed by GPU UUID.
 ///
 /// Handles are stored as `usize` bits from [`GpmSample::into_handle`] so this
 /// crate never names `nvml-wrapper`'s private FFI sample type.
 pub(crate) struct GpmState {
-    prev: Mutex<HashMap<String, usize>>,
+    prev: Mutex<HashMap<String, RetainedSample<Nvml>>>,
 }
 
 impl GpmState {
@@ -98,6 +118,24 @@ impl GpmState {
         }
     }
 
+    /// Discard a stale raw handle without calling NVML on a different session.
+    fn discard_replaced_sample<T>(
+        map: &mut HashMap<String, RetainedSample<T>>,
+        uuid: &str,
+        nvml: &std::sync::Arc<T>,
+    ) -> bool {
+        if map.get(uuid).is_some_and(|sample| !sample.belongs_to(nvml)) {
+            map.remove(uuid);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn handle_replaced(&self, uuid: &str, nvml: &std::sync::Arc<Nvml>) -> bool {
+        let mut map = self.prev.lock().unwrap_or_else(|error| error.into_inner());
+        Self::discard_replaced_sample(&mut map, uuid, nvml)
+    }
+
     /// Take a GPM sample and, when a previous sample exists for `uuid`,
     /// compute metrics.
     ///
@@ -107,7 +145,11 @@ impl GpmState {
     /// issue #5), we immediately take a second sample after a short gap and
     /// return the computed metrics. Subsequent polls reuse the cached
     /// handle with no extra sleep.
-    pub(crate) fn collect(&self, nvml: &Nvml, device: &Device<'_>) -> Option<GpmMetrics> {
+    pub(crate) fn collect(
+        &self,
+        nvml: &std::sync::Arc<Nvml>,
+        device: &Device<'_>,
+    ) -> Option<GpmMetrics> {
         if Self::is_disabled() {
             return None;
         }
@@ -127,7 +169,7 @@ impl GpmState {
             let second = match device.gpm_sample() {
                 Ok(s) => s,
                 Err(_) => {
-                    map.insert(uuid, sample_to_bits(cur));
+                    map.insert(uuid, RetainedSample::new(nvml, sample_to_bits(cur)));
                     return None;
                 }
             };
@@ -135,28 +177,28 @@ impl GpmState {
                 Ok(r) => r,
                 Err(_) => {
                     let _ = cur.free();
-                    map.insert(uuid, sample_to_bits(second));
+                    map.insert(uuid, RetainedSample::new(nvml, sample_to_bits(second)));
                     return None;
                 }
             };
             let metrics = metrics_from_results(&results);
             let _ = cur.free();
-            map.insert(uuid, sample_to_bits(second));
+            map.insert(uuid, RetainedSample::new(nvml, sample_to_bits(second)));
             return Some(metrics);
         };
 
-        let prev = unsafe { sample_from_bits(nvml, prev_bits) };
+        let prev = unsafe { sample_from_bits(nvml, prev_bits.bits) };
         let results = match gpm_metrics_get(nvml, &prev, &cur, IDS) {
             Ok(r) => r,
             Err(_) => {
                 drop(prev);
-                map.insert(uuid, sample_to_bits(cur));
+                map.insert(uuid, RetainedSample::new(nvml, sample_to_bits(cur)));
                 return None;
             }
         };
         drop(prev);
 
-        map.insert(uuid, sample_to_bits(cur));
+        map.insert(uuid, RetainedSample::new(nvml, sample_to_bits(cur)));
         Some(metrics_from_results(&results))
     }
 
@@ -179,11 +221,15 @@ impl GpmState {
 
     /// Free every cached sample through `nvml`. Call before the reader drops
     /// while the NVML library is still alive.
-    pub(crate) fn free_all(&self, nvml: &Nvml) {
+    pub(crate) fn free_all(&self, nvml: &std::sync::Arc<Nvml>) {
         let Ok(mut map) = self.prev.lock() else {
             return;
         };
-        for (_, bits) in map.drain() {
+        for (_, sample) in map.drain() {
+            if !sample.belongs_to(nvml) {
+                continue;
+            }
+            let bits = sample.bits;
             let sample = unsafe { sample_from_bits(nvml, bits) };
             let _ = sample.free();
         }
@@ -385,6 +431,26 @@ fn metrics_from_results(results: &[Result<GpmMetricResult, NvmlError>]) -> GpmMe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn driver_replacement_discards_the_previous_sample_before_delta() {
+        let old = std::sync::Arc::new(1);
+        let new = std::sync::Arc::new(2);
+        let mut samples = HashMap::from([("gpu".to_owned(), RetainedSample::new(&old, 17))]);
+        assert!(!GpmState::discard_replaced_sample(
+            &mut samples,
+            "gpu",
+            &old
+        ));
+        drop(old);
+        assert!(GpmState::discard_replaced_sample(&mut samples, "gpu", &new));
+        assert!(samples.is_empty());
+        assert!(!GpmState::discard_replaced_sample(
+            &mut samples,
+            "gpu",
+            &new
+        ));
+    }
 
     #[test]
     fn pct_to_ratio_scales_and_rejects_nonsense() {

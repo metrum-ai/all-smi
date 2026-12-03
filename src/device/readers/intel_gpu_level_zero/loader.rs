@@ -64,9 +64,9 @@ pub(crate) fn cap_handle_count(reported: u32, what: &'static str) -> (usize, u32
 /// every refresh tick if a host genuinely exceeds the cap.
 static L0_CAP_WARN: Once = Once::new();
 
-// Library search paths. We mirror tpu_pjrt.rs by trying the SONAME
-// first (so the dynamic linker can do its usual search), then a small
-// set of well-known absolute paths. dlopen handles `LD_LIBRARY_PATH`
+// Library search paths. We try the SONAME first (so the dynamic linker
+// can do its usual search), then a small set of well-known absolute
+// paths. dlopen handles `LD_LIBRARY_PATH`
 // itself when the SONAME-only forms are passed.
 #[cfg(target_os = "linux")]
 pub(crate) const LIBZE_PATHS: &[&str] = &[
@@ -172,9 +172,6 @@ pub enum SysmanRoute {
 /// [`initialize_runtime`] ran rather than re-derived afterwards.
 #[derive(Debug, Clone)]
 pub struct LevelZeroProbe {
-    /// `cfg!(all_smi_level_zero)`. Always true where this type exists; the
-    /// field carries the answer to callers that are compiled either way.
-    pub compiled_in: bool,
     /// Every candidate this target would try, in order.
     pub searched_paths: &'static [&'static str],
     /// The entry that loaded with all mandatory symbols resolved.
@@ -215,7 +212,6 @@ pub fn probe() -> LevelZeroProbe {
             .copied()
             .unwrap_or((None, LevelZeroInit::LoaderMissing, None));
     LevelZeroProbe {
-        compiled_in: true,
         searched_paths: LIBZE_PATHS,
         loaded_path,
         init,
@@ -438,22 +434,7 @@ pub(crate) fn format_pci_bdf(addr: &ffi::zes_pci_address_t) -> String {
 /// Normalise the PCI bus string we get from sysfs / WMI to the format
 /// produced by [`format_pci_bdf`] so map lookups succeed regardless of
 /// case differences across kernels.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))] // Only the Linux reader uses it.
 pub fn normalise_pci_bdf(raw: &str) -> String {
     raw.to_ascii_lowercase()
-}
-
-/// Test-only helper. Injects a synthetic device map so [`with_runtime`]
-/// can be exercised without a real Level Zero loader. Calling this in
-/// production is unsupported.
-///
-/// NOTE: Because `LZ_RUNTIME` is a process-wide `OnceCell`, the test
-/// runner serialises through this entry point. The helper is a no-op
-/// if the runtime has already been initialised by some other test or
-/// by production code.
-#[cfg(test)]
-pub(crate) fn install_test_runtime(_map: HashMap<String, zes_device_handle_t_send>) {
-    // No-op placeholder: full mock substitution requires a feature
-    // flag the issue scope explicitly skipped (synthetic L0 runtime is
-    // a follow-up). The presence of this hook reserves the public
-    // shape for future tests.
 }

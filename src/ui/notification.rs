@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use chrono::{DateTime, Local};
 use std::time::Duration;
 
 #[derive(Debug)]
@@ -39,20 +38,16 @@ impl std::error::Error for NotificationError {}
 #[derive(Clone, Debug)]
 pub struct Notification {
     pub message: String,
-    pub created_at: DateTime<Local>,
+    pub created_at: jiff::Timestamp,
     pub duration_seconds: u64,
-    #[allow(dead_code)] // Future notification system architecture
     pub notification_type: NotificationType,
 }
 
 #[derive(Clone, Debug)]
 pub enum NotificationType {
-    #[allow(dead_code)]
     Info,
     Warning,
-    #[allow(dead_code)]
     Error,
-    #[allow(dead_code)]
     Status,
 }
 
@@ -81,7 +76,7 @@ impl Notification {
 
         Ok(Self {
             message,
-            created_at: Local::now(),
+            created_at: jiff::Timestamp::now(),
             duration_seconds,
             notification_type,
         })
@@ -94,16 +89,13 @@ impl Notification {
         }
     }
 
-    #[allow(dead_code)]
     pub fn remaining_time(&self) -> Result<Duration, NotificationError> {
         let elapsed = self.get_elapsed_time()?;
         Ok(Duration::from_secs(self.duration_seconds).saturating_sub(elapsed))
     }
 
     fn get_elapsed_time(&self) -> Result<Duration, NotificationError> {
-        Local::now()
-            .signed_duration_since(self.created_at)
-            .to_std()
+        Duration::try_from(jiff::Timestamp::now().duration_since(self.created_at))
             .map_err(|_| NotificationError::SystemTimeError)
     }
 }
@@ -130,7 +122,6 @@ impl NotificationManager {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn show_with_duration(
         &mut self,
         message: String,
@@ -143,7 +134,6 @@ impl NotificationManager {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn clear(&mut self) {
         self.current_notification = None;
     }
@@ -162,12 +152,10 @@ impl NotificationManager {
             .map(|n| n.message.as_str())
     }
 
-    #[allow(dead_code)] // Future notification system architecture
     pub fn get_current_notification(&self) -> Option<&Notification> {
         self.current_notification.as_ref()
     }
 
-    #[allow(dead_code)]
     pub fn has_notification(&self) -> bool {
         self.current_notification.is_some()
     }
@@ -175,7 +163,6 @@ impl NotificationManager {
 
 // Helper functions for common notification types
 impl NotificationManager {
-    #[allow(dead_code)]
     pub fn info(&mut self, message: String) -> Result<(), NotificationError> {
         self.show(message, NotificationType::Info)
     }
@@ -184,17 +171,14 @@ impl NotificationManager {
         self.show(message, NotificationType::Warning)
     }
 
-    #[allow(dead_code)]
     pub fn error(&mut self, message: String) -> Result<(), NotificationError> {
         self.show(message, NotificationType::Error)
     }
 
-    #[allow(dead_code)]
     pub fn status(&mut self, message: String) -> Result<(), NotificationError> {
         self.show(message, NotificationType::Status)
     }
 
-    #[allow(dead_code)]
     pub fn persistent_status(&mut self, message: String) -> Result<(), NotificationError> {
         // Use a very long duration instead of u64::MAX to avoid overflow issues
         const PERSISTENT_DURATION: u64 = 365 * 24 * 60 * 60; // 1 year in seconds
