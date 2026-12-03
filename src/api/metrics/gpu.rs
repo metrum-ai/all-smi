@@ -1511,6 +1511,25 @@ mod tests {
     }
 
     #[test]
+    fn exporter_preserves_a_reported_zero_for_used_memory() {
+        let mut gpu = make_nvidia_gpu();
+        gpu.used_memory = 0;
+        gpu.total_memory = 4096;
+
+        let output = GpuMetricExporter::new(&[gpu]).export_metrics();
+        for (metric, value) in [
+            ("all_smi_gpu_memory_used_bytes{", " 0"),
+            ("all_smi_gpu_memory_total_bytes{", " 4096"),
+        ] {
+            assert!(
+                output
+                    .lines()
+                    .any(|line| line.starts_with(metric) && line.ends_with(value))
+            );
+        }
+    }
+
+    #[test]
     fn exporter_omits_memory_gauges_when_reader_marks_them_unavailable() {
         let mut gpu = make_nvidia_gpu();
         gpu.name = "NPU Strix Halo".to_string();
