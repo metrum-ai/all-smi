@@ -35,6 +35,7 @@ struct FakeCollector {
     cpu_sleep: Duration,
     memory_sleep: Duration,
     chassis_sleep: Duration,
+    chassis: Vec<ChassisInfo>,
 }
 
 impl FakeCollector {
@@ -77,7 +78,7 @@ impl SnapshotCollector for FakeCollector {
 
     fn collect_chassis(&self) -> Vec<ChassisInfo> {
         std::thread::sleep(self.chassis_sleep);
-        Vec::new()
+        self.chassis.clone()
     }
 
     fn collect_processes(&self) -> Vec<ProcessInfo> {
@@ -289,4 +290,26 @@ async fn collect_once_output_is_unchanged_for_healthy_and_timed_out_readers() {
         );
     }
     slow.release_gpu();
+}
+
+#[tokio::test]
+async fn chassis_only_snapshot_preserves_the_platform_reading() {
+    let collector = Arc::new(FakeCollector {
+        chassis: vec![ChassisInfo {
+            total_power_watts: Some(37.0),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let includes = SnapshotIncludes {
+        chassis: true,
+        ..Default::default()
+    };
+    let snapshot = collect_once(collector.clone(), &includes, Duration::from_secs(5)).await;
+    assert!(snapshot.errors.is_empty());
+    assert!(snapshot.gpus.is_none());
+    let chassis = snapshot.chassis.unwrap();
+    assert_eq!(chassis.len(), 1);
+    assert_eq!(chassis[0].total_power_watts, Some(37.0));
+    assert_eq!(collector.gpu_entries.load(Ordering::SeqCst), 0);
 }

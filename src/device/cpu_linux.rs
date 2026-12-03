@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::RwLock;
+use std::sync::{Once, RwLock};
 use sysinfo::System;
 
 use once_cell::sync::Lazy;
@@ -293,7 +293,7 @@ pub struct LinuxCpuReader {
     // System handle for CPU monitoring
     system: RwLock<System>,
     // Track if we've done the first refresh
-    first_refresh_done: RwLock<bool>,
+    first_refresh: Once,
     /// Static tier topology, read from sysfs once at construction and never
     /// per tick (issue #473).
     topology: CpuTopology,
@@ -362,7 +362,7 @@ impl LinuxCpuReader {
         Self {
             container_info,
             system: RwLock::new(system),
-            first_refresh_done: RwLock::new(false),
+            first_refresh: Once::new(),
             topology,
             temp_source: &CPU_TEMP_SOURCE,
             machine,
@@ -418,22 +418,21 @@ impl LinuxCpuReader {
         sampled.unwrap_or(static_base)
     }
 
+    fn refresh_cpu_usage(&self, wait: impl FnOnce(std::time::Duration)) {
+        self.first_refresh.call_once(|| {
+            self.system.write().unwrap().refresh_cpu_usage();
+            wait(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+        });
+        self.system.write().unwrap().refresh_cpu_usage();
+    }
+
     fn get_cpu_info_from_proc(&self) -> Result<CpuInfo, Box<dyn std::error::Error>> {
         let static_info = self
             .static_info
             .as_ref()
             .ok_or("/proc/cpuinfo was unreadable when the CPU reader was built")?;
 
-        // OPTIMIZATION: Refresh CPU usage ONCE per collection cycle
-        // On first call, do initial refresh with delay to establish baseline
-        if !*self.first_refresh_done.read().unwrap() {
-            self.system.write().unwrap().refresh_cpu_usage();
-            // Minimal delay for initial measurement (only on first call)
-            std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
-            *self.first_refresh_done.write().unwrap() = true;
-        }
-        // Single refresh for current data
-        self.system.write().unwrap().refresh_cpu_usage();
+        self.refresh_cpu_usage(std::thread::sleep);
         let hostname = get_hostname();
         let instance = hostname.clone();
         let time = jiff::ZonedDateTime::now()
@@ -541,9 +540,7 @@ impl LinuxCpuReader {
             if system.cpus().is_empty() {
                 drop(system);
                 // Fallback: refresh if not yet initialized (for direct test calls)
-                self.system.write().unwrap().refresh_cpu_usage();
-                std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
-                self.system.write().unwrap().refresh_cpu_usage();
+                self.refresh_cpu_usage(std::thread::sleep);
             }
         }
 

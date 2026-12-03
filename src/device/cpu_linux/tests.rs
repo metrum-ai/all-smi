@@ -569,3 +569,13 @@ fn topology_builder_drops_implausible_cpu_ids() {
     assert_eq!(topology.tier_index_for(u32::MAX), None);
     assert_counts_match_assignments(&topology);
 }
+
+#[test]
+fn first_refresh_waits_for_sysinfo_only_once() {
+    let reader = LinuxCpuReader::new();
+    let mut waits = Vec::new();
+    for _ in 0..3 {
+        reader.refresh_cpu_usage(|duration| waits.push(duration));
+    }
+    assert_eq!(waits, [sysinfo::MINIMUM_CPU_UPDATE_INTERVAL]);
+}
