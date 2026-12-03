@@ -316,7 +316,9 @@ pub async fn collect_once_gated<C: SnapshotCollector + ?Sized + 'static>(
         );
     }
 
-    if let (Some(gpus), Some(chassis)) = (snap.gpus.as_ref(), snap.chassis.take()) {
+    if let Some(gpus) = snap.gpus.as_ref()
+        && let Some(chassis) = snap.chassis.take()
+    {
         snap.chassis = Some(crate::metrics::gpu_readings::inject_chassis_gpu_power(
             chassis, gpus,
         ));

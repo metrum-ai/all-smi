@@ -158,6 +158,13 @@ mod tests {
         use std::collections::HashMap;
 
         let gpu = GpuInfo {
+            throttle_reasons: None,
+            energy_hw_millijoules: None,
+            remapped_rows: None,
+            nvlink_errors: Vec::new(),
+            utilization_samples: None,
+            xid_event_counts: Default::default(),
+
             uuid: "NPU-1".to_string(),
             time: "2026-12-02 10:00:00".to_string(),
             name: "Furiosa RNGD".to_string(),

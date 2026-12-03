@@ -405,6 +405,13 @@ pub(crate) mod tests {
     /// A GPU row with every optional field empty, for render-path tests.
     pub(crate) fn test_gpu(uuid: &str, name: &str, hostname: &str) -> GpuInfo {
         GpuInfo {
+            throttle_reasons: None,
+            energy_hw_millijoules: None,
+            remapped_rows: None,
+            nvlink_errors: Vec::new(),
+            utilization_samples: None,
+            xid_event_counts: Default::default(),
+
             uuid: uuid.to_string(),
             time: String::new(),
             name: name.to_string(),
@@ -599,6 +606,8 @@ pub(crate) mod tests {
         ];
         for (pid, user) in [(1u32, "alice"), (2, "bob")] {
             state.remote_process_info.push(ParsedProcessRow {
+                sm_util_pct: None,
+
                 host: "host-0".into(),
                 pid,
                 user: user.into(),

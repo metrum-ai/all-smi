@@ -923,6 +923,8 @@ mod tests {
         // filtering and sorting the rows.
         let make =
             |user: &str, is_system: bool, vram: u64, power: f64, nodes: usize| UserAggregate {
+                power_weighting: "vram",
+
                 user: user.into(),
                 is_system,
                 node_count: nodes,

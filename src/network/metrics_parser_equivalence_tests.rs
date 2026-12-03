@@ -218,6 +218,13 @@ fn fully_detailed_nvidia_gpu() -> GpuInfo {
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
     GpuInfo {
+        throttle_reasons: None,
+        energy_hw_millijoules: None,
+        remapped_rows: None,
+        nvlink_errors: Vec::new(),
+        utilization_samples: None,
+        xid_event_counts: Default::default(),
+
         uuid: "GPU-5b1c6e04-8d0f-6a3e-9b43-2f6b1a7c9d10".to_string(),
         time: String::new(),
         name: "NVIDIA RTX PRO 6000 Blackwell Server Edition".to_string(),

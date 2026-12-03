@@ -108,6 +108,13 @@ mod tests {
 
     fn furiosa_npu(detail: &[(&str, &str)]) -> GpuInfo {
         GpuInfo {
+            throttle_reasons: None,
+            energy_hw_millijoules: None,
+            remapped_rows: None,
+            nvlink_errors: Vec::new(),
+            utilization_samples: None,
+            xid_event_counts: Default::default(),
+
             uuid: "09512C86-0702-4303-8F43-434445434443".to_string(),
             time: "2026-12-02 10:00:00".to_string(),
             name: "Furiosa RNGD".to_string(),

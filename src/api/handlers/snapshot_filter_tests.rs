@@ -118,6 +118,10 @@ fn filter_truncates_long_process_command_line() {
 
     let long_cmd = "python ".to_string() + &"A".repeat(4096);
     let proc = ProcessInfo {
+        gpu_mem_util: None,
+        enc_util: None,
+        dec_util: None,
+
         device_id: 0,
         device_uuid: "uuid-0".to_string(),
         pid: 42,
@@ -172,6 +176,10 @@ fn filter_truncates_long_process_name() {
 
     let long_name = "N".repeat(512);
     let proc = ProcessInfo {
+        gpu_mem_util: None,
+        enc_util: None,
+        dec_util: None,
+
         device_id: 0,
         device_uuid: String::new(),
         pid: 1,
@@ -213,6 +221,10 @@ fn filter_truncates_long_user_field() {
 
     let long_user = "U".repeat(512);
     let proc = ProcessInfo {
+        gpu_mem_util: None,
+        enc_util: None,
+        dec_util: None,
+
         device_id: 0,
         device_uuid: String::new(),
         pid: 1,
@@ -250,6 +262,10 @@ fn filter_leaves_short_process_fields_intact() {
     use crate::device::ProcessInfo;
 
     let proc = ProcessInfo {
+        gpu_mem_util: None,
+        enc_util: None,
+        dec_util: None,
+
         device_id: 0,
         device_uuid: "uuid".to_string(),
         pid: 1,
@@ -318,6 +334,10 @@ fn full_snapshot() -> Snapshot {
     use crate::storage::info::StorageInfo;
 
     let process = ProcessInfo {
+        gpu_mem_util: None,
+        enc_util: None,
+        dec_util: None,
+
         device_id: 0,
         device_uuid: "GPU-A".to_string(),
         pid: 4242,

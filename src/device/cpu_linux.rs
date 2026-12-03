@@ -429,7 +429,7 @@ impl LinuxCpuReader {
         if !*self.first_refresh_done.read().unwrap() {
             self.system.write().unwrap().refresh_cpu_usage();
             // Minimal delay for initial measurement (only on first call)
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
             *self.first_refresh_done.write().unwrap() = true;
         }
         // Single refresh for current data
@@ -542,7 +542,7 @@ impl LinuxCpuReader {
                 drop(system);
                 // Fallback: refresh if not yet initialized (for direct test calls)
                 self.system.write().unwrap().refresh_cpu_usage();
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
                 self.system.write().unwrap().refresh_cpu_usage();
             }
         }

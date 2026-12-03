@@ -27,6 +27,10 @@ pub(in crate::device::process_list) fn process(
     uses_gpu: bool,
 ) -> ProcessInfo {
     ProcessInfo {
+        gpu_mem_util: None,
+        enc_util: None,
+        dec_util: None,
+
         device_id: 0,
         device_uuid: device_uuid.to_string(),
         pid,

@@ -121,6 +121,13 @@ pub(super) fn validate_exposition(body: &str) -> Result<(), String> {
 
 fn gpu(uuid: &str, name: &str, device_type: &str) -> GpuInfo {
     GpuInfo {
+        throttle_reasons: None,
+        energy_hw_millijoules: None,
+        remapped_rows: None,
+        nvlink_errors: Vec::new(),
+        utilization_samples: None,
+        xid_event_counts: Default::default(),
+
         uuid: uuid.to_string(),
         time: String::new(),
         name: name.to_string(),
@@ -155,6 +162,10 @@ fn gpu(uuid: &str, name: &str, device_type: &str) -> GpuInfo {
 
 fn process(pid: u32) -> ProcessInfo {
     ProcessInfo {
+        gpu_mem_util: None,
+        enc_util: None,
+        dec_util: None,
+
         device_id: 0,
         device_uuid: "GPU-A".to_string(),
         pid,
