@@ -2,6 +2,25 @@
 
 # Deep-telemetry progress
 
+## Issue #61 — read-only telemetry skill
+
+The published v0.30.0-metrum.1 x86_64 musl binary captured an RTX A6000 on
+driver 595.91.07. The baseline reported 0% GPU utilization, 1 of 49,140 MiB
+used, and 39 °C. A 30-second recording covered a 20-second CUDA workload.
+The CSV export contained 20 utilization samples for the same device UUID in
+the workload window, with a peak of 97%. The final snapshot reported 0% and
+43 °C. Neither snapshot reported a reader error. An independent reader
+correctly interpreted the baseline using only the skill and the snapshot.
+
+The release workspace built both plugins with rustc 1.100.1. The release
+library suite reported `2598 passed; 0 failed; 2 ignored`. The default-parallel
+library API regression suite reported `26 passed; 0 failed`. The external
+DCGM hostengine, library, and profiling diagnostics passed. The RTX A6000
+lacks NVIDIA GPM support, so the focused doctor returned 1 and the standard
+smoke script stopped at its GPM warning. Independent default and forced
+fallback scrapes each returned three `source="dcgm"` samples and
+`all_smi_up` equal to 1. Default GPM-source validation remains outstanding.
+
 ## Issue #33 — permission-aware local TUI startup (Metrum AI)
 
 On Linux AMD systems, `local` checks whether the current user can read and

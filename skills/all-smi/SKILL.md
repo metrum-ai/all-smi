@@ -9,6 +9,8 @@ description: Use all-smi to inspect live GPU, NPU, CPU, and memory telemetry, ca
 1. Use a shell with the all-smi release on PATH. Agents without skill discovery can
    follow this file directly, for example through AGENTS.md. Keep collection read-only.
    Never change clocks, power limits, or workload processes. Check available readers first.
+   Read each diagnostic result. The Linux musl build can report an NVML load
+   failure and still collect NVIDIA telemetry through nvidia-smi.
 
    ```sh
    all-smi doctor
@@ -23,14 +25,17 @@ description: Use all-smi to inspect live GPU, NPU, CPU, and memory telemetry, ca
    ```
 
 3. Check the snapshot exit status before parsing. Exit 0 means output was written.
-   Check the top-level `errors` array even on success. An omitted array means no reported errors. Report partial failures and
+   Check the top-level `errors` array even on success. An omitted array means
+   no reported errors. Report partial failures and
    missing devices alongside valid readings. Exit 1 means collection or output
    failed. Exit 2 means invalid arguments. A configured non-JSON
    `snapshot.default_format` can override explicit JSON. Verify the format before parsing.
-   For the first GPU in the snapshot, read `gpus[0]`. To resolve an external GPU ordinal, match its UUID first. Report
+   For the first GPU in the snapshot, read `gpus[0]`. To resolve an external GPU
+   ordinal, match its UUID first. Report
    `utilization` in percent, `used_memory` out of `total_memory` in bytes
    (divide each by 1,048,576 for MiB), `temperature` in °C, and
-   `power_consumption` in watts. Treat absent measurements as unavailable.
+   `power_consumption` in watts. Treat missing values, negative utilization or power,
+   and zero temperature as unavailable. Zero utilization can indicate an idle GPU.
 
 4. Use CSV for tabular data or Prometheus for a single scrape. Take multiple JSON
    samples for a bounded window. The result is an array with one object per sample.
