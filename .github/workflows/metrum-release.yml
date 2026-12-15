@@ -209,7 +209,8 @@ jobs:
         run: |
           set -euo pipefail
           BIN_DIR=target/${{ matrix.target }}/release
-          mkdir -p package
+          mkdir -p package/skills
+          cp -R skills/all-smi package/skills/
           cp "$BIN_DIR/${{ matrix.artifact_name }}" package/
           if [ "${AMD_PLUGIN_BUILT:-false}" = true ]; then
             cp "$BIN_DIR/liball_smi_amd.so" package/
@@ -227,7 +228,8 @@ jobs:
         run: |
           set -euo pipefail
           BIN="target/${{ matrix.target }}/release/${{ matrix.artifact_name }}"
-          mkdir -p package
+          mkdir -p package/skills
+          cp -R skills/all-smi package/skills/
           cp "$BIN" package/
           chmod +x "package/${{ matrix.artifact_name }}"
           if [ -f docs/man/all-smi.1 ]; then

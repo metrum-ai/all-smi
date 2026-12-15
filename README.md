@@ -142,6 +142,7 @@ Configuration is optional. To keep an exporter running across reboots, follow th
 | Use local/remote views, SSH, filters, alerts, or keyboard controls | [Monitoring guide](docs/usage.md) |
 | Set persistent options or environment variables | [Configuration reference](docs/configuration.md) |
 | Run an exporter at boot and find its logs | [Service guide](docs/services.md) |
+| Read hardware telemetry from a shell agent | [all-smi Agent Skill](skills/all-smi/) |
 | Script exports or record/replay an incident | [Snapshots and recording](docs/recording-and-scripting.md) |
 | Diagnose missing metrics or create a support bundle | [Troubleshooting](docs/troubleshooting.md) |
 | Integrate Prometheus, JSON, or SSE | [API reference](API.md) |
